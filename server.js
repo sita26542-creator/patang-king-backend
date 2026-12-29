@@ -20,6 +20,8 @@ const HEARTBEAT_INTERVAL_MS = 30_000;
 function createBackend(options = {}) {
   const host = options.host || process.env.HOST || "127.0.0.1";
   const port = options.port ?? Number(process.env.PORT || 8787);
+  const authRateLimit = options.authRateLimit || AUTH_RATE_LIMIT;
+  const authRateWindowMs = options.authRateWindowMs || AUTH_RATE_WINDOW_MS;
   const accountStore = createAccountStore({
     databasePath: options.databasePath || process.env.DATABASE_PATH ||
       path.join(__dirname, "data", "multiplayer.sqlite"),
@@ -43,10 +45,10 @@ function createBackend(options = {}) {
     const key = request.socket.remoteAddress || "unknown";
     let entry = authRateLimits.get(key);
     if (!entry || entry.expiresAt <= now) {
-      entry = { count: 0, expiresAt: now + AUTH_RATE_WINDOW_MS };
+      entry = { count: 0, expiresAt: now + authRateWindowMs };
       authRateLimits.set(key, entry);
     }
-    if (entry.count >= AUTH_RATE_LIMIT) {
+    if (entry.count >= authRateLimit) {
       throw new AccountError(429, "RATE_LIMITED", "Too many account attempts. Try again in a minute.");
     }
     entry.count += 1;
@@ -439,7 +441,14 @@ function createBackend(options = {}) {
   }
 
   function makeRoom(roomCode, players, status, stageNumber = 1) {
-    const room = { roomCode, players, status, stageNumber };
+    const room = {
+      roomCode,
+      players,
+      status,
+      stageNumber,
+      legacyPlayers: new Map(),
+      legacyScores: new Map()
+    };
     rooms.set(roomCode, room);
     players.forEach((player, playerIndex) => {
       player.client.roomCode = roomCode;
@@ -449,18 +458,26 @@ function createBackend(options = {}) {
     return room;
   }
 
+  function getRoomPlayers(room) {
+    return room.players.map((player, index) => ({
+      playerId: player.playerId,
+      displayName: player.client.account.displayName,
+      playerIndex: index
+    }));
+  }
+
   function removePlayerFromRoom(client, reason) {
     const roomCode = client.roomCode;
     if (!roomCode) return;
 
     const room = rooms.get(roomCode);
     client.roomCode = undefined;
-    client.playerId = undefined;
     client.playerIndex = undefined;
     if (!room) return;
 
     const playerIndex = room.players.findIndex((player) => player.client === client);
     if (playerIndex === -1) return;
+    removeLegacyPlayer(room, client);
     room.players.splice(playerIndex, 1);
     if (!room.players.length) {
       rooms.delete(roomCode);
@@ -483,11 +500,7 @@ function createBackend(options = {}) {
   }
 
   function sendLobbyUpdate(room, joinedName) {
-    const players = room.players.map((player, index) => ({
-      playerId: player.playerId,
-      displayName: player.client.account.displayName,
-      playerIndex: index
-    }));
+    const players = getRoomPlayers(room);
     for (const player of room.players) {
       send(player.client, {
         type: "room:lobby-joined",
@@ -495,9 +508,169 @@ function createBackend(options = {}) {
         stageNumber: room.stageNumber,
         playerCount: room.players.length,
         joinedName,
+        playerId: player.playerId,
         players
       });
     }
+  }
+
+  function getLegacyScore(room) {
+    const score = Object.create(null);
+    for (const [name, values] of room.legacyScores) {
+      score[name] = values;
+    }
+    return score;
+  }
+
+  function getLegacyUser(player, legacyPlayer) {
+    return {
+      id: player.client.account.id,
+      foto: 0,
+      name: player.client.account.displayName,
+      nick: player.client.account.displayName,
+      i: player.client.playerIndex % 2,
+      pipa: legacyPlayer.pipa,
+      l: legacyPlayer.spawnIndex
+    };
+  }
+
+  function sendLegacyEvent(client, event, args) {
+    send(client, { type: "game:legacy:event", event, args });
+  }
+
+  function broadcastLegacyEvent(room, event, args, excludedClient) {
+    for (const legacyPlayer of room.legacyPlayers.values()) {
+      if (legacyPlayer.client !== excludedClient) {
+        sendLegacyEvent(legacyPlayer.client, event, args);
+      }
+    }
+  }
+
+  function removeLegacyPlayer(room, client) {
+    const legacyPlayer = room.legacyPlayers.get(client.playerId);
+    if (!legacyPlayer) return;
+    room.legacyPlayers.delete(client.playerId);
+    room.legacyScores.delete(legacyPlayer.name);
+    broadcastLegacyEvent(room, "saiu", [legacyPlayer.name, getLegacyScore(room)]);
+  }
+
+  function joinLegacyGame(client) {
+    const room = client.roomCode && rooms.get(client.roomCode);
+    if (!room || room.status !== "playing") {
+      sendError(client, "NOT_IN_ACTIVE_ROOM", "Join an active room before starting the game.");
+      return;
+    }
+    const existing = room.legacyPlayers.get(client.playerId);
+    if (existing) {
+      const users = Object.create(null);
+      for (const player of room.players) {
+        const legacyPlayer = room.legacyPlayers.get(player.playerId);
+        if (legacyPlayer) users[legacyPlayer.name] = getLegacyUser(player, legacyPlayer);
+      }
+      sendLegacyEvent(client, "game", [users, getLegacyScore(room), 2500]);
+      return;
+    }
+
+    const legacyPlayer = {
+      client,
+      name: client.account.displayName,
+      pipa: [],
+      spawnIndex: client.playerIndex || 0
+    };
+    room.legacyPlayers.set(client.playerId, legacyPlayer);
+    room.legacyScores.set(legacyPlayer.name, [0, 0]);
+
+    const users = Object.create(null);
+    for (const player of room.players) {
+      const roomPlayer = room.legacyPlayers.get(player.playerId);
+      if (roomPlayer) users[roomPlayer.name] = getLegacyUser(player, roomPlayer);
+    }
+    const score = getLegacyScore(room);
+    sendLegacyEvent(client, "game", [users, score, 2500]);
+    const newPlayer = getLegacyUser({ client, playerIndex: client.playerIndex }, legacyPlayer);
+    broadcastLegacyEvent(room, "addPerso", [newPlayer, score], client);
+  }
+
+  function relayLegacyGameEvent(client, message) {
+    const room = client.roomCode && rooms.get(client.roomCode);
+    const legacyPlayer = room && room.legacyPlayers.get(client.playerId);
+    if (!room || !legacyPlayer) {
+      sendError(client, "GAME_NOT_STARTED", "Start the room game before sending game events.");
+      return;
+    }
+
+    const event = message.event;
+    const args = Array.isArray(message.args) ? message.args : [];
+    if (event === "pipa") {
+      const pipa = args[0];
+      if (!pipa || typeof pipa !== "object" || Array.isArray(pipa)) {
+        sendError(client, "INVALID_GAME_EVENT", "Kite state must be an object.");
+        return;
+      }
+      const update = Object.assign({}, pipa, { n: legacyPlayer.name });
+      if (update.s === "add") {
+        legacyPlayer.pipa = [update.pipa, update.linha, update.x, update.y, update.z];
+      } else if (update.s === "rem") {
+        legacyPlayer.pipa = [];
+      }
+      broadcastLegacyEvent(room, event, [update], client);
+      return;
+    }
+
+    if (event === 1) {
+      const input = args[0];
+      if (!Array.isArray(input) || input.length > 12) {
+        sendError(client, "INVALID_GAME_EVENT", "Game control input is invalid.");
+        return;
+      }
+      const update = input.slice();
+      update.splice(1, 0, legacyPlayer.name);
+      broadcastLegacyEvent(room, event, [update], client);
+      return;
+    }
+
+    if (event === "voou") {
+      const result = args[0];
+      if (!result || typeof result !== "object" || result.cortou !== legacyPlayer.name) {
+        sendError(client, "INVALID_GAME_EVENT", "Only the cutting player's result can be submitted.");
+        return;
+      }
+      const cutScore = room.legacyScores.get(result.cortou);
+      const flownScore = room.legacyScores.get(result.voou);
+      if (!cutScore || !flownScore) {
+        sendError(client, "INVALID_GAME_EVENT", "Both kites must belong to this room.");
+        return;
+      }
+      cutScore[0] += 1;
+      flownScore[1] += 1;
+      broadcastLegacyEvent(room, event, [result, getLegacyScore(room)]);
+      return;
+    }
+
+    if (event === "parede") {
+      const update = Object.assign({}, args[0], { n: legacyPlayer.name });
+      broadcastLegacyEvent(room, event, [update], client);
+      return;
+    }
+
+    if (event === "mudarLocalizacao") {
+      const location = args[0];
+      if (!Number.isInteger(location) || location < 0 || location > 99) {
+        sendError(client, "INVALID_GAME_EVENT", "Choose a valid map location.");
+        return;
+      }
+      legacyPlayer.spawnIndex = location;
+      broadcastLegacyEvent(room, event, [{ id: legacyPlayer.name, l: location }], client);
+      return;
+    }
+
+    if (event === "setMsg") {
+      const text = typeof args[0] === "string" ? args[0].slice(0, 240) : "";
+      if (text) broadcastLegacyEvent(room, event, [text], client);
+      return;
+    }
+
+    sendError(client, "INVALID_GAME_EVENT", "Unsupported game event.");
   }
 
   function enterQueue(client) {
@@ -526,6 +699,8 @@ function createBackend(options = {}) {
           type: "match:found",
           roomCode,
           stageNumber: room.stageNumber,
+          playerCount: room.players.length,
+          players: getRoomPlayers(room),
           playerId: player.playerId,
           playerIndex: player.client.playerIndex,
           opponentId: room.players.find((other) => other.client !== player.client).playerId,
@@ -560,11 +735,10 @@ function createBackend(options = {}) {
       }
       clearTimeout(client.authTimeout);
       client.account = user;
-      client.playerId = user.id;
       markPlayerActive(user);
       send(client, {
         type: "authenticated",
-        playerId: user.id,
+        playerId: client.playerId,
         displayName: user.displayName,
         role: user.role,
         highestUnlockedStage: user.highestUnlockedStage
@@ -587,6 +761,20 @@ function createBackend(options = {}) {
         send(client, { type: "queue:left" });
         break;
 
+      case "game:legacy:join":
+        joinLegacyGame(client);
+        break;
+
+      case "game:legacy:leave": {
+        const room = client.roomCode && rooms.get(client.roomCode);
+        if (room) removeLegacyPlayer(room, client);
+        break;
+      }
+
+      case "game:legacy:event":
+        relayLegacyGameEvent(client, message);
+        break;
+
       case "room:create": {
         if (client.roomCode) {
           sendError(client, "ALREADY_IN_ROOM", "Leave the current room before creating another.");
@@ -601,13 +789,25 @@ function createBackend(options = {}) {
         removeFromQueue(client);
         const roomCode = createRoomCode();
         const playerId = client.playerId;
-        const room = makeRoom(roomCode, [{ client, playerId }], "waiting", stageNumber);
+        const room = makeRoom(roomCode, [{ client, playerId }], "playing", stageNumber);
         send(client, {
           type: "room:created",
           roomCode,
           stageNumber: room.stageNumber,
+          playerCount: room.players.length,
+          players: getRoomPlayers(room),
           playerId,
           playerIndex: 0,
+          displayName: client.account.displayName
+        });
+        send(client, {
+          type: "room:ready",
+          roomCode,
+          stageNumber: room.stageNumber,
+          playerId,
+          playerIndex: 0,
+          playerCount: 1,
+          players: getRoomPlayers(room),
           displayName: client.account.displayName
         });
         break;
@@ -637,8 +837,7 @@ function createBackend(options = {}) {
         room.players.push({ client, playerId: client.playerId });
         client.roomCode = roomCode;
         client.playerIndex = room.players.length - 1;
-        if (room.status === "waiting" && room.players.length === 2) {
-          room.status = "playing";
+        if (room.players.length === 2) {
           room.players.forEach((player) => {
             send(player.client, {
               type: "room:ready",
@@ -646,6 +845,8 @@ function createBackend(options = {}) {
               stageNumber: room.stageNumber,
               playerId: player.playerId,
               playerIndex: player.client.playerIndex,
+              playerCount: room.players.length,
+              players: getRoomPlayers(room),
               opponentId: room.players.find((other) => other.client !== player.client).playerId,
               displayName: player.client.account.displayName,
               opponentName: room.players.find((other) => other.client !== player.client).client.account.displayName

@@ -1,0 +1,17 @@
+{
+  "name": "patang-king-multiplayer-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "WebSocket lobby and matchmaking backend for Patang King",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=22.5"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

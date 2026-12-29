@@ -1,0 +1,807 @@
+"use strict";
+
+const crypto = require("node:crypto");
+const http = require("node:http");
+const path = require("node:path");
+const { URL } = require("node:url");
+const WebSocket = require("ws");
+const { AccountError, MAX_PROFILE_PHOTO_BYTES, createAccountStore } = require("./accounts");
+
+const ROOM_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const ROOM_CODE_LENGTH = 6;
+const MAX_ROOM_PLAYERS = 10;
+const MAX_CLIENT_MESSAGE_BYTES = 8 * 1024;
+const MAX_HTTP_BODY_BYTES = 16 * 1024;
+const MAX_PROFILE_PHOTO_BODY_BYTES = Math.ceil(MAX_PROFILE_PHOTO_BYTES / 3) * 4 + 1024;
+const AUTH_RATE_WINDOW_MS = 60_000;
+const AUTH_RATE_LIMIT = 10;
+const HEARTBEAT_INTERVAL_MS = 30_000;
+
+function createBackend(options = {}) {
+  const host = options.host || process.env.HOST || "127.0.0.1";
+  const port = options.port ?? Number(process.env.PORT || 8787);
+  const accountStore = createAccountStore({
+    databasePath: options.databasePath || process.env.DATABASE_PATH ||
+      path.join(__dirname, "data", "multiplayer.sqlite"),
+    adminEmail: options.adminEmail,
+    adminPassword: options.adminPassword
+  });
+  const allowedOrigins = new Set(
+    (options.allowedOrigins || process.env.ALLOWED_ORIGINS || "http://localhost:3000,http://127.0.0.1:3000")
+      .split(",")
+      .map((origin) => origin.trim())
+      .filter(Boolean)
+  );
+  const rooms = new Map();
+  const queue = [];
+  const clients = new Set();
+  const playerPresence = new Map();
+  const authRateLimits = new Map();
+
+  function enforceAuthRateLimit(request) {
+    const now = Date.now();
+    const key = request.socket.remoteAddress || "unknown";
+    let entry = authRateLimits.get(key);
+    if (!entry || entry.expiresAt <= now) {
+      entry = { count: 0, expiresAt: now + AUTH_RATE_WINDOW_MS };
+      authRateLimits.set(key, entry);
+    }
+    if (entry.count >= AUTH_RATE_LIMIT) {
+      throw new AccountError(429, "RATE_LIMITED", "Too many account attempts. Try again in a minute.");
+    }
+    entry.count += 1;
+    if (authRateLimits.size > 5000) {
+      for (const [address, limit] of authRateLimits) {
+        if (limit.expiresAt <= now) authRateLimits.delete(address);
+      }
+    }
+  }
+
+  function sendJson(response, status, body, origin) {
+    if (origin && allowedOrigins.has(origin)) {
+      response.setHeader("access-control-allow-origin", origin);
+      response.setHeader("vary", "Origin");
+    }
+    response.writeHead(status, {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store"
+    });
+    response.end(JSON.stringify(body));
+  }
+
+  function readJsonBody(request, maxBytes = MAX_HTTP_BODY_BYTES) {
+    return new Promise((resolve, reject) => {
+      const chunks = [];
+      let totalBytes = 0;
+      let tooLarge = false;
+      request.on("data", (chunk) => {
+        totalBytes += chunk.length;
+        if (totalBytes > maxBytes) {
+          tooLarge = true;
+          chunks.length = 0;
+          return;
+        }
+        if (!tooLarge) chunks.push(chunk);
+      });
+      request.on("end", () => {
+        if (tooLarge) {
+          reject(new AccountError(413, "BODY_TOO_LARGE", "Request body is too large."));
+          return;
+        }
+        try {
+          const value = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+          if (!value || typeof value !== "object" || Array.isArray(value)) {
+            reject(new AccountError(400, "INVALID_BODY", "Request body must be a JSON object."));
+            return;
+          }
+          resolve(value);
+        } catch {
+          reject(new AccountError(400, "INVALID_JSON", "Request body must contain valid JSON."));
+        }
+      });
+      request.on("error", reject);
+    });
+  }
+
+  function getBearerToken(request) {
+    const header = request.headers.authorization;
+    const match = typeof header === "string" && /^Bearer ([A-Za-z0-9_-]+)$/.exec(header);
+    return match ? match[1] : "";
+  }
+
+  function requireUser(request) {
+    const user = accountStore.getUserForToken(getBearerToken(request));
+    if (!user) throw new AccountError(401, "AUTH_REQUIRED", "Log in to continue.");
+    markPlayerActive(user);
+    return user;
+  }
+
+  function requirePlayer(request) {
+    const user = requireUser(request);
+    if (user.role !== "player") {
+      throw new AccountError(403, "PLAYER_REQUIRED", "This feature is for player accounts.");
+    }
+    return user;
+  }
+
+  function markPlayerActive(user) {
+    if (user && user.role === "player") playerPresence.set(user.id, Date.now());
+  }
+
+  function getAdminOverview() {
+    const now = Date.now();
+    const activeSince = now - 60_000;
+    for (const [userId, lastSeen] of playerPresence) {
+      if (lastSeen < activeSince) playerPresence.delete(userId);
+    }
+
+    const onlinePlayerIds = new Set(playerPresence.keys());
+    const liveRooms = Array.from(rooms.values()).filter((room) => room.status === "playing");
+    const playingPlayerIds = new Set();
+    for (const client of clients) {
+      if (client.account && client.account.role === "player") onlinePlayerIds.add(client.account.id);
+    }
+    for (const room of liveRooms) {
+      for (const player of room.players) {
+        if (player.client.account && player.client.account.role === "player") {
+          onlinePlayerIds.add(player.client.account.id);
+          playingPlayerIds.add(player.client.account.id);
+        }
+      }
+    }
+
+    const players = accountStore.listPlayers();
+    return {
+      stats: {
+        onlinePlayers: onlinePlayerIds.size,
+        playersInMatches: playingPlayerIds.size,
+        liveMatches: liveRooms.length,
+        waitingPlayers: new Set(queue
+          .filter((client) => client.account && client.account.role === "player")
+          .map((client) => client.account.id)).size,
+        totalPlayers: accountStore.countPlayers(),
+        updatedAt: new Date(now).toISOString()
+      },
+      players: players.map((player) => ({
+        displayName: player.displayName,
+        email: player.email,
+        lastActive: player.lastActive,
+        online: onlinePlayerIds.has(player.id),
+        playing: playingPlayerIds.has(player.id)
+      }))
+    };
+  }
+
+  async function handleHttpRequest(request, response) {
+    const origin = request.headers.origin;
+    if (origin && !allowedOrigins.has(origin)) {
+      sendJson(response, 403, { error: "ORIGIN_NOT_ALLOWED", message: "This origin is not allowed." });
+      return;
+    }
+    if (origin && allowedOrigins.has(origin)) {
+      response.setHeader("access-control-allow-origin", origin);
+      response.setHeader("access-control-allow-headers", "Authorization, Content-Type");
+      response.setHeader("access-control-allow-methods", "GET, POST, OPTIONS");
+      response.setHeader("access-control-max-age", "600");
+      response.setHeader("vary", "Origin");
+    }
+    if (request.method === "OPTIONS") {
+      response.writeHead(204);
+      response.end();
+      return;
+    }
+
+    const requestUrl = new URL(request.url, `http://${request.headers.host || "localhost"}`);
+    if (request.method === "GET" && requestUrl.pathname === "/health") {
+      sendJson(response, 200, {
+        ok: true,
+        service: "patang-king-multiplayer",
+        activeConnections: clients.size,
+        waitingPlayers: queue.filter((client) => client.readyState === WebSocket.OPEN).length,
+        activeRooms: rooms.size
+      }, origin);
+      return;
+    }
+
+    if (request.method === "POST" && requestUrl.pathname.startsWith("/api/")) {
+      if (!String(request.headers["content-type"] || "").toLowerCase().startsWith("application/json")) {
+        throw new AccountError(415, "JSON_REQUIRED", "Send the request as application/json.");
+      }
+      const body = await readJsonBody(
+        request,
+        requestUrl.pathname === "/api/profile/photo" ? MAX_PROFILE_PHOTO_BODY_BYTES : MAX_HTTP_BODY_BYTES
+      );
+      if (requestUrl.pathname === "/api/profile/photo") {
+        const user = requirePlayer(request);
+        if (
+          typeof body.data !== "string" ||
+          body.data.length > Math.ceil(MAX_PROFILE_PHOTO_BYTES / 3) * 4
+        ) {
+          throw new AccountError(400, "INVALID_PROFILE_PHOTO", "Choose a JPG or PNG image under 256 KB.");
+        }
+        const imageData = Buffer.from(body.data, "base64");
+        if (
+          imageData.length === 0 ||
+          imageData.length > MAX_PROFILE_PHOTO_BYTES ||
+          imageData.toString("base64") !== body.data
+        ) {
+          throw new AccountError(400, "INVALID_PROFILE_PHOTO", "Choose a JPG or PNG image under 256 KB.");
+        }
+        sendJson(response, 200, accountStore.saveProfilePhoto(user.id, body.mimeType, imageData), origin);
+        return;
+      }
+      if (requestUrl.pathname === "/api/auth/register") {
+        enforceAuthRateLimit(request);
+        sendJson(response, 201, await accountStore.register(body), origin);
+        return;
+      }
+      if (requestUrl.pathname === "/api/auth/login") {
+        enforceAuthRateLimit(request);
+        sendJson(response, 200, await accountStore.login(body), origin);
+        return;
+      }
+      if (requestUrl.pathname === "/api/auth/logout") {
+        const user = requireUser(request);
+        if (user.role === "player") playerPresence.delete(user.id);
+        accountStore.logout(getBearerToken(request));
+        sendJson(response, 200, { ok: true, userId: user.id }, origin);
+        return;
+      }
+      if (requestUrl.pathname === "/api/progress/open") {
+        const user = requireUser(request);
+        sendJson(response, 200, accountStore.saveStage(user.id, body.stage), origin);
+        return;
+      }
+      if (requestUrl.pathname === "/api/progress/complete") {
+        const user = requireUser(request);
+        sendJson(response, 200, accountStore.completeStage(user.id, body.stage, body.score), origin);
+        return;
+      }
+      if (requestUrl.pathname === "/api/presence") {
+        const user = requireUser(request);
+        markPlayerActive(user);
+        sendJson(response, 200, { ok: true }, origin);
+        return;
+      }
+      if (requestUrl.pathname === "/api/friends/request") {
+        const user = requirePlayer(request);
+        sendJson(response, 200, accountStore.requestFriend(user.id, body.friendId || body.email), origin);
+        return;
+      }
+      if (requestUrl.pathname === "/api/friends/respond") {
+        const user = requirePlayer(request);
+        sendJson(response, 200, accountStore.respondToFriendRequest(user.id, body.friendId, body.action), origin);
+        return;
+      }
+      if (requestUrl.pathname === "/api/friends/remove") {
+        const user = requirePlayer(request);
+        sendJson(response, 200, accountStore.removeFriend(user.id, body.friendId), origin);
+        return;
+      }
+    }
+
+    if (request.method === "GET" && requestUrl.pathname === "/api/me") {
+      const user = requireUser(request);
+      sendJson(response, 200, { user }, origin);
+      return;
+    }
+    const profilePhotoMatch = /^\/api\/players\/([0-9a-f-]{36})\/avatar$/i.exec(requestUrl.pathname);
+    if (request.method === "GET" && profilePhotoMatch) {
+      requirePlayer(request);
+      const photo = accountStore.getProfilePhoto(profilePhotoMatch[1]);
+      if (!photo) {
+        throw new AccountError(404, "PROFILE_PHOTO_NOT_FOUND", "This player has not uploaded a profile photo.");
+      }
+      if (origin && allowedOrigins.has(origin)) {
+        response.setHeader("access-control-allow-origin", origin);
+        response.setHeader("vary", "Origin");
+      }
+      response.writeHead(200, {
+        "content-type": photo.mimeType,
+        "content-length": photo.imageData.length,
+        "cache-control": "private, no-store",
+        "x-content-type-options": "nosniff"
+      });
+      response.end(photo.imageData);
+      return;
+    }
+    if (request.method === "GET" && requestUrl.pathname === "/api/players") {
+      const user = requirePlayer(request);
+      const players = accountStore.searchPlayers(user.id, requestUrl.searchParams.get("search") || "");
+      const directory = players.map((player) => {
+        const client = Array.from(clients).find((candidate) =>
+          candidate.account && candidate.account.id === player.id);
+        const room = client && client.roomCode ? rooms.get(client.roomCode) : null;
+        const lastSeen = playerPresence.get(player.id) || Date.parse(player.lastActive);
+        const minutesSinceActive = Math.max(0, Math.floor((Date.now() - lastSeen) / 60_000));
+        const online = Boolean(room && room.status === "playing") ||
+          (Number.isFinite(lastSeen) && Date.now() - lastSeen < 60_000);
+        return {
+          id: player.id,
+          displayName: player.displayName,
+          profilePhotoUrl: player.profilePhotoUrl,
+          friendStatus: player.friendStatus,
+          status: room && room.status === "playing" ? "playing" : online ? "online" : "offline",
+          minutesSinceActive
+        };
+      });
+      sendJson(response, 200, { players: directory }, origin);
+      return;
+    }
+    if (request.method === "GET" && requestUrl.pathname === "/api/friends") {
+      const user = requirePlayer(request);
+      const friendData = accountStore.getFriendData(user.id);
+      const online = (friend) => ({
+        ...friend,
+        online: Date.now() - (playerPresence.get(friend.id) || 0) < 60_000
+      });
+      sendJson(response, 200, {
+        friends: friendData.friends.map(online),
+        incoming: friendData.incoming.map(online)
+      }, origin);
+      return;
+    }
+    if (request.method === "GET" && requestUrl.pathname === "/api/leaderboard") {
+      const user = requirePlayer(request);
+      const period = requestUrl.searchParams.get("period") || "day";
+      sendJson(response, 200, accountStore.getLeaderboard(period, user.id), origin);
+      return;
+    }
+    if (request.method === "GET" && requestUrl.pathname === "/api/admin/players") {
+      const user = requireUser(request);
+      if (user.role !== "admin") {
+        throw new AccountError(403, "ADMIN_REQUIRED", "Owner access is required.");
+      }
+      sendJson(response, 200, {
+        players: accountStore.listPlayers().map((player) => ({
+          displayName: player.displayName,
+          email: player.email,
+          lastActive: player.lastActive
+        }))
+      }, origin);
+      return;
+    }
+    if (request.method === "GET" && requestUrl.pathname === "/api/admin/overview") {
+      const user = requireUser(request);
+      if (user.role !== "admin") {
+        throw new AccountError(403, "ADMIN_REQUIRED", "Owner access is required.");
+      }
+      sendJson(response, 200, getAdminOverview(), origin);
+      return;
+    }
+
+    sendJson(response, 404, { error: "NOT_FOUND", message: "Not found." }, origin);
+  }
+
+  const server = http.createServer((request, response) => {
+    handleHttpRequest(request, response).catch((error) => {
+      if (error instanceof AccountError) {
+        sendJson(response, error.status, { error: error.code, message: error.message }, request.headers.origin);
+        return;
+      }
+      console.error("HTTP request failed:", error);
+      if (!response.headersSent) {
+        sendJson(response, 500, { error: "INTERNAL_ERROR", message: "The request could not be completed." }, request.headers.origin);
+      } else {
+        response.destroy();
+      }
+    });
+  });
+
+  const webSocketServer = new WebSocket.WebSocketServer({
+    noServer: true,
+    maxPayload: MAX_CLIENT_MESSAGE_BYTES
+  });
+
+  server.on("upgrade", (request, socket, head) => {
+    const requestUrl = new URL(request.url, `http://${request.headers.host || "localhost"}`);
+    if (requestUrl.pathname !== "/ws") {
+      socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+
+    const origin = request.headers.origin;
+    if (origin && !allowedOrigins.has(origin)) {
+      socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+
+    webSocketServer.handleUpgrade(request, socket, head, (client) => {
+      webSocketServer.emit("connection", client, request);
+    });
+  });
+
+  function send(client, message) {
+    if (client.readyState === WebSocket.OPEN) {
+      client.send(JSON.stringify(message));
+    }
+  }
+
+  function sendError(client, code, message) {
+    send(client, { type: "error", code, message });
+  }
+
+  function removeFromQueue(client) {
+    const index = queue.indexOf(client);
+    if (index !== -1) queue.splice(index, 1);
+    client.inQueue = false;
+  }
+
+  function createRoomCode() {
+    let roomCode;
+    do {
+      const bytes = crypto.randomBytes(ROOM_CODE_LENGTH);
+      roomCode = Array.from(bytes, (byte) => ROOM_CODE_ALPHABET[byte % ROOM_CODE_ALPHABET.length]).join("");
+    } while (rooms.has(roomCode));
+    return roomCode;
+  }
+
+  function makeRoom(roomCode, players, status, stageNumber = 1) {
+    const room = { roomCode, players, status, stageNumber };
+    rooms.set(roomCode, room);
+    players.forEach((player, playerIndex) => {
+      player.client.roomCode = roomCode;
+      player.client.playerId = player.playerId;
+      player.client.playerIndex = playerIndex;
+    });
+    return room;
+  }
+
+  function removePlayerFromRoom(client, reason) {
+    const roomCode = client.roomCode;
+    if (!roomCode) return;
+
+    const room = rooms.get(roomCode);
+    client.roomCode = undefined;
+    client.playerId = undefined;
+    client.playerIndex = undefined;
+    if (!room) return;
+
+    const playerIndex = room.players.findIndex((player) => player.client === client);
+    if (playerIndex === -1) return;
+    room.players.splice(playerIndex, 1);
+    if (!room.players.length) {
+      rooms.delete(roomCode);
+      return;
+    }
+    room.players.forEach((player, index) => {
+      player.client.playerIndex = index;
+      send(player.client, {
+        type: "room:player-left",
+        roomCode,
+        reason,
+        playerCount: room.players.length,
+        players: room.players.map((entry) => ({
+          playerId: entry.playerId,
+          displayName: entry.client.account.displayName,
+          playerIndex: entry.client.playerIndex
+        }))
+      });
+    });
+  }
+
+  function sendLobbyUpdate(room, joinedName) {
+    const players = room.players.map((player, index) => ({
+      playerId: player.playerId,
+      displayName: player.client.account.displayName,
+      playerIndex: index
+    }));
+    for (const player of room.players) {
+      send(player.client, {
+        type: "room:lobby-joined",
+        roomCode: room.roomCode,
+        stageNumber: room.stageNumber,
+        playerCount: room.players.length,
+        joinedName,
+        players
+      });
+    }
+  }
+
+  function enterQueue(client) {
+    if (client.roomCode) {
+      sendError(client, "ALREADY_IN_ROOM", "Leave the current room before matchmaking.");
+      return;
+    }
+    if (client.inQueue) {
+      send(client, { type: "queue:waiting" });
+      return;
+    }
+
+    while (queue.length) {
+      const opponent = queue.shift();
+      opponent.inQueue = false;
+      if (opponent.readyState !== WebSocket.OPEN) continue;
+
+      const roomCode = createRoomCode();
+      const players = [
+        { client: opponent, playerId: opponent.playerId },
+        { client, playerId: client.playerId }
+      ];
+      const room = makeRoom(roomCode, players, "playing", 1);
+      room.players.forEach((player) => {
+        send(player.client, {
+          type: "match:found",
+          roomCode,
+          stageNumber: room.stageNumber,
+          playerId: player.playerId,
+          playerIndex: player.client.playerIndex,
+          opponentId: room.players.find((other) => other.client !== player.client).playerId,
+          displayName: player.client.account.displayName,
+          opponentName: room.players.find((other) => other.client !== player.client).client.account.displayName
+        });
+      });
+      return;
+    }
+
+    client.inQueue = true;
+    queue.push(client);
+    send(client, { type: "queue:waiting" });
+  }
+
+  function handleMessage(client, message) {
+    if (!message || typeof message !== "object" || Array.isArray(message)) {
+      sendError(client, "INVALID_MESSAGE", "Expected a JSON object.");
+      return;
+    }
+
+    if (message.type === "auth") {
+      if (client.account) {
+        sendError(client, "ALREADY_AUTHENTICATED", "This connection already has an account.");
+        return;
+      }
+      const user = accountStore.getUserForToken(message.token);
+      if (!user) {
+        sendError(client, "AUTH_REQUIRED", "Log in before joining multiplayer.");
+        client.close(1008, "Authentication required");
+        return;
+      }
+      clearTimeout(client.authTimeout);
+      client.account = user;
+      client.playerId = user.id;
+      markPlayerActive(user);
+      send(client, {
+        type: "authenticated",
+        playerId: user.id,
+        displayName: user.displayName,
+        role: user.role,
+        highestUnlockedStage: user.highestUnlockedStage
+      });
+      return;
+    }
+
+    if (!client.account) {
+      sendError(client, "AUTH_REQUIRED", "Log in before joining multiplayer.");
+      return;
+    }
+
+    switch (message.type) {
+      case "queue:join":
+        enterQueue(client);
+        break;
+
+      case "queue:leave":
+        removeFromQueue(client);
+        send(client, { type: "queue:left" });
+        break;
+
+      case "room:create": {
+        if (client.roomCode) {
+          sendError(client, "ALREADY_IN_ROOM", "Leave the current room before creating another.");
+          return;
+        }
+        const stageNumber = message.stageNumber === undefined ? 1 : message.stageNumber;
+        const highestUnlockedStage = Number(client.account.highestUnlockedStage) || 1;
+        if (!Number.isInteger(stageNumber) || stageNumber < 1 || stageNumber > highestUnlockedStage) {
+          sendError(client, "STAGE_LOCKED", "Choose a stage you have unlocked.");
+          return;
+        }
+        removeFromQueue(client);
+        const roomCode = createRoomCode();
+        const playerId = client.playerId;
+        const room = makeRoom(roomCode, [{ client, playerId }], "waiting", stageNumber);
+        send(client, {
+          type: "room:created",
+          roomCode,
+          stageNumber: room.stageNumber,
+          playerId,
+          playerIndex: 0,
+          displayName: client.account.displayName
+        });
+        break;
+      }
+
+      case "room:join": {
+        if (client.roomCode) {
+          sendError(client, "ALREADY_IN_ROOM", "Leave the current room before joining another.");
+          return;
+        }
+        const roomCode = typeof message.roomCode === "string" ? message.roomCode.trim().toUpperCase() : "";
+        const room = rooms.get(roomCode);
+        if (!room) {
+          sendError(client, "ROOM_NOT_FOUND", "That room code is not available.");
+          return;
+        }
+        if (room.players.length >= MAX_ROOM_PLAYERS) {
+          sendError(client, "ROOM_FULL", "That room already has 10 players.");
+          return;
+        }
+        if (room.status !== "waiting" && room.status !== "playing") {
+          sendError(client, "ROOM_NOT_AVAILABLE", "That room is not available.");
+          return;
+        }
+
+        removeFromQueue(client);
+        room.players.push({ client, playerId: client.playerId });
+        client.roomCode = roomCode;
+        client.playerIndex = room.players.length - 1;
+        if (room.status === "waiting" && room.players.length === 2) {
+          room.status = "playing";
+          room.players.forEach((player) => {
+            send(player.client, {
+              type: "room:ready",
+              roomCode,
+              stageNumber: room.stageNumber,
+              playerId: player.playerId,
+              playerIndex: player.client.playerIndex,
+              opponentId: room.players.find((other) => other.client !== player.client).playerId,
+              displayName: player.client.account.displayName,
+              opponentName: room.players.find((other) => other.client !== player.client).client.account.displayName
+            });
+          });
+        } else {
+          sendLobbyUpdate(room, client.account.displayName);
+        }
+        break;
+      }
+
+      case "room:leave":
+        removeFromQueue(client);
+        if (client.roomCode) {
+          removePlayerFromRoom(client, "left");
+          send(client, { type: "room:left" });
+        } else {
+          send(client, { type: "room:left" });
+        }
+        break;
+
+      case "game:input": {
+        const room = client.roomCode && rooms.get(client.roomCode);
+        if (!room || room.status !== "playing") {
+          sendError(client, "NOT_IN_ACTIVE_MATCH", "Join a match before sending game input.");
+          return;
+        }
+        if (!message.input || typeof message.input !== "object" || Array.isArray(message.input)) {
+          sendError(client, "INVALID_INPUT", "Game input must be a JSON object.");
+          return;
+        }
+        for (const player of room.players) {
+          if (player.client !== client) {
+            send(player.client, {
+              type: "game:input",
+              playerId: client.playerId,
+              input: message.input
+            });
+          }
+        }
+        break;
+      }
+
+      default:
+        sendError(client, "UNKNOWN_MESSAGE_TYPE", "Unsupported message type.");
+    }
+  }
+
+  webSocketServer.on("connection", (client) => {
+    client.playerId = crypto.randomUUID();
+    client.account = null;
+    client.inQueue = false;
+    client.isAlive = true;
+    clients.add(client);
+    client.authTimeout = setTimeout(() => {
+      if (!client.account && client.readyState === WebSocket.OPEN) {
+        sendError(client, "AUTH_REQUIRED", "Log in before joining multiplayer.");
+        client.close(1008, "Authentication required");
+      }
+    }, 10_000);
+    client.authTimeout.unref();
+
+    send(client, { type: "connected", playerId: client.playerId });
+
+    client.on("pong", () => {
+      client.isAlive = true;
+    });
+    client.on("message", (rawMessage) => {
+      let message;
+      try {
+        message = JSON.parse(rawMessage.toString());
+      } catch {
+        sendError(client, "INVALID_JSON", "Message must contain valid JSON.");
+        return;
+      }
+      handleMessage(client, message);
+    });
+    client.on("close", () => {
+      clearTimeout(client.authTimeout);
+      clients.delete(client);
+      removeFromQueue(client);
+      removePlayerFromRoom(client, "disconnected");
+    });
+    client.on("error", (error) => {
+      console.error("WebSocket client error:", error.message);
+    });
+  });
+
+  const heartbeat = setInterval(() => {
+    for (const client of webSocketServer.clients) {
+      if (!client.isAlive) {
+        client.terminate();
+        continue;
+      }
+      client.isAlive = false;
+      client.ping();
+    }
+  }, HEARTBEAT_INTERVAL_MS);
+  heartbeat.unref();
+
+  return {
+    server,
+    listen() {
+      return accountStore.initialize().then(() => new Promise((resolve, reject) => {
+        const onError = (error) => reject(error);
+        server.once("error", onError);
+        server.listen(port, host, () => {
+          server.off("error", onError);
+          resolve(server.address());
+        });
+      }));
+    },
+    close() {
+      clearInterval(heartbeat);
+      for (const client of webSocketServer.clients) client.terminate();
+      return new Promise((resolve, reject) => {
+        webSocketServer.close((webSocketError) => {
+          if (webSocketError) {
+            reject(webSocketError);
+            return;
+          }
+          const closeDatabase = () => {
+            try {
+              accountStore.close();
+              resolve();
+            } catch (error) {
+              reject(error);
+            }
+          };
+          if (!server.listening) {
+            closeDatabase();
+            return;
+          }
+          server.close((httpError) => {
+            if (httpError) {
+              reject(httpError);
+              return;
+            }
+            closeDatabase();
+          });
+        });
+      });
+    }
+  };
+}
+
+if (require.main === module) {
+  const backend = createBackend();
+  backend.listen().then((address) => {
+    console.log(`Multiplayer backend listening on http://${address.address}:${address.port}`);
+    console.log(`Health check: http://${address.address}:${address.port}/health`);
+    console.log(`WebSocket: ws://${address.address}:${address.port}/ws`);
+  }).catch((error) => {
+    console.error("Could not start multiplayer backend:", error);
+    process.exitCode = 1;
+  });
+}
+
+module.exports = { createBackend };

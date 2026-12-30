@@ -15,7 +15,7 @@ function createPostgresStore(options = {}) {
   return { store, close: testDatabase.close };
 }
 
-test("PostgreSQL store supports accounts, saved progress, photos, and rankings", async () => {
+test("PostgreSQL store supports accounts, saved progress, and challenges", async () => {
   const testDatabase = createPostgresStore();
   const { store } = testDatabase;
   try {
@@ -25,11 +25,15 @@ test("PostgreSQL store supports accounts, saved progress, photos, and rankings",
       email: "postgres@example.com",
       password: "safe-password-123"
     });
+
     await store.completeStage(account.user.id, 1, 14);
     const currentUser = await store.getUserForToken(account.token);
     assert.equal(currentUser.lastStage, 2);
     assert.equal(currentUser.highestUnlockedStage, 2);
-    assert.equal(currentUser.totalPoints, 14);
+    assert.ok(currentUser.totalPoints >= 14);
+
+    const challenges = await store.getChallenges(account.user.id);
+    assert.ok(challenges.daily.progress >= 0);
 
     const leaderboard = await store.getLeaderboard("day", account.user.id);
     assert.equal(leaderboard.yourPoints, currentUser.totalPoints);

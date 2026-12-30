@@ -16,6 +16,36 @@ const SESSION_LIFETIME_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_STAGE = 52;
 const TARGET_SCORE = 12;
 const MAX_PROFILE_PHOTO_BYTES = 256 * 1024;
+const DAILY_CHALLENGES = [
+  {
+    id: "finish-stage",
+    title: "Daily flight",
+    description: "Complete any stage with at least 12 cuts.",
+    target: 1,
+    minimumScore: 12,
+    rewardPoints: 25
+  },
+  {
+    id: "high-score",
+    title: "High-score flight",
+    description: "Complete a stage with at least 15 cuts.",
+    target: 1,
+    minimumScore: 15,
+    rewardPoints: 40
+  },
+  {
+    id: "stage-streak",
+    title: "Rooftop streak",
+    description: "Complete two different stages today.",
+    target: 2,
+    minimumScore: 12,
+    rewardPoints: 50
+  }
+];
+const CHALLENGE_EVENT_TARGET = 3;
+const CHALLENGE_EVENT_REWARD = 100;
+const INDIA_OFFSET_MS = 330 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 class AccountError extends Error {
   constructor(status, code, message) {
@@ -98,6 +128,47 @@ function makePublicUser(row) {
   };
 }
 
+function getIndiaDate(now) {
+  return new Date(now.getTime() + INDIA_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+function getDailyChallenge(now) {
+  const date = getIndiaDate(now);
+  const dayNumber = Math.floor(Date.parse(`${date}T00:00:00.000Z`) / DAY_MS);
+  return {
+    ...DAILY_CHALLENGES[dayNumber % DAILY_CHALLENGES.length],
+    challengeId: `daily:${date}`,
+    date
+  };
+}
+
+function getSeasonalEvent(now) {
+  const date = getIndiaDate(now);
+  let year = Number(date.slice(0, 4));
+  let startsAt = `${year}-01-10T00:00:00+05:30`;
+  let endsAt = `${year}-01-17T00:00:00+05:30`;
+  if (now >= new Date(endsAt)) {
+    year += 1;
+    startsAt = `${year}-01-10T00:00:00+05:30`;
+    endsAt = `${year}-01-17T00:00:00+05:30`;
+  }
+  const startTime = new Date(startsAt);
+  const endTime = new Date(endsAt);
+  const status = now < startTime ? "upcoming" : now < endTime ? "active" : "ended";
+  return {
+    id: `uttarayan:${year}`,
+    title: `Uttarayan ${year}`,
+    description: `Complete ${CHALLENGE_EVENT_TARGET} different stages during the Uttarayan event.`,
+    target: CHALLENGE_EVENT_TARGET,
+    minimumScore: TARGET_SCORE,
+    rewardPoints: CHALLENGE_EVENT_REWARD,
+    startsAt,
+    endsAt,
+    endsOn: `${year}-01-16`,
+    status
+  };
+}
+
 async function hashPassword(password) {
   const salt = crypto.randomBytes(16);
   const hash = await scrypt(password, salt, PASSWORD_BYTES, {
@@ -137,6 +208,7 @@ function createAccountStore(options = {}) {
     return createPostgresAccountStore(options);
   }
 
+  const clock = options.clock || (() => new Date());
   const databasePath = options.databasePath ||
     process.env.DATABASE_PATH ||
     path.join(__dirname, "data", "multiplayer.sqlite");
@@ -183,6 +255,22 @@ function createAccountStore(options = {}) {
       created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS score_events_time_idx ON score_events(created_at, user_id);
+    CREATE TABLE IF NOT EXISTS challenge_progress (
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      challenge_id TEXT NOT NULL,
+      progress INTEGER NOT NULL DEFAULT 0 CHECK (progress >= 0),
+      completed_at TEXT,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (user_id, challenge_id)
+    );
+    CREATE TABLE IF NOT EXISTS challenge_stage_credits (
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      challenge_id TEXT NOT NULL,
+      stage INTEGER NOT NULL CHECK (stage BETWEEN 1 AND ${MAX_STAGE}),
+      score INTEGER NOT NULL CHECK (score BETWEEN ${TARGET_SCORE} AND 10000),
+      credited_at TEXT NOT NULL,
+      PRIMARY KEY (user_id, challenge_id, stage)
+    );
     CREATE TABLE IF NOT EXISTS friend_links (
       requester_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       recipient_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -350,6 +438,73 @@ function createAccountStore(options = {}) {
     return makePublicUser(getUserById(userId));
   }
 
+  function recordChallengeStage(userId, challengeId, stage, score, challenge, now) {
+    if (score < challenge.minimumScore) return;
+
+    const progress = database.prepare(`
+      SELECT completed_at FROM challenge_progress
+      WHERE user_id = ? AND challenge_id = ?
+    `).get(userId, challengeId);
+    if (progress && progress.completed_at) return;
+
+    const credit = database.prepare(`
+      INSERT OR IGNORE INTO challenge_stage_credits (user_id, challenge_id, stage, score, credited_at)
+      VALUES (?, ?, ?, ?, ?)
+    `).run(userId, challengeId, stage, score, now);
+    if (!credit.changes) return;
+
+    const creditedStages = database.prepare(`
+      SELECT COUNT(*) AS count FROM challenge_stage_credits
+      WHERE user_id = ? AND challenge_id = ?
+    `).get(userId, challengeId).count;
+    const nextProgress = Math.min(challenge.target, Number(creditedStages));
+    const completedAt = nextProgress >= challenge.target ? now : null;
+    database.prepare(`
+      INSERT INTO challenge_progress (user_id, challenge_id, progress, completed_at, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(user_id, challenge_id) DO UPDATE SET
+        progress = excluded.progress,
+        completed_at = COALESCE(challenge_progress.completed_at, excluded.completed_at),
+        updated_at = excluded.updated_at
+    `).run(userId, challengeId, nextProgress, completedAt, now);
+
+    if (completedAt) {
+      database.prepare(`
+        INSERT INTO score_events (id, user_id, stage, score, created_at)
+        VALUES (?, ?, ?, ?, ?)
+      `).run(crypto.randomUUID(), userId, stage, challenge.rewardPoints, now);
+    }
+  }
+
+  function getChallengeStatus(userId, challengeId) {
+    const progress = database.prepare(`
+      SELECT progress, completed_at FROM challenge_progress
+      WHERE user_id = ? AND challenge_id = ?
+    `).get(userId, challengeId);
+    return {
+      progress: progress ? Number(progress.progress) : 0,
+      completed: Boolean(progress && progress.completed_at),
+      completedAt: progress ? progress.completed_at : null
+    };
+  }
+
+  function getChallenges(userId) {
+    const now = clock();
+    const daily = getDailyChallenge(now);
+    const seasonal = getSeasonalEvent(now);
+    return {
+      daily: {
+        ...daily,
+        ...getChallengeStatus(userId, daily.challengeId)
+      },
+      seasonal: {
+        ...seasonal,
+        ...getChallengeStatus(userId, seasonal.id)
+      },
+      updatedAt: now.toISOString()
+    };
+  }
+
   function completeStage(userId, stage, score) {
     if (!Number.isInteger(stage) || stage < 1 || stage > MAX_STAGE) {
       throw new AccountError(400, "INVALID_STAGE", "Stage must be between 1 and 52.");
@@ -357,23 +512,46 @@ function createAccountStore(options = {}) {
     if (!Number.isInteger(score) || score < TARGET_SCORE || score > 10_000) {
       throw new AccountError(400, "TARGET_NOT_MET", "Reach the 12-cut target to complete this stage.");
     }
-    const user = getUserById(userId);
-    if (stage > user.highest_unlocked_stage) {
-      throw new AccountError(403, "STAGE_LOCKED", "That stage has not been unlocked.");
+    const now = clock().toISOString();
+    database.exec("BEGIN IMMEDIATE");
+    try {
+      const user = getUserById(userId);
+      if (stage > user.highest_unlocked_stage) {
+        throw new AccountError(403, "STAGE_LOCKED", "That stage has not been unlocked.");
+      }
+      const nextUnlocked = stage === user.highest_unlocked_stage
+        ? Math.min(MAX_STAGE, stage + 1)
+        : user.highest_unlocked_stage;
+      database.prepare(`
+        UPDATE users
+        SET last_stage = ?, highest_unlocked_stage = ?, last_active_at = ?
+        WHERE id = ?
+      `).run(nextUnlocked, nextUnlocked, now, userId);
+      database.prepare(`
+        INSERT INTO score_events (id, user_id, stage, score, created_at)
+        VALUES (?, ?, ?, ?, ?)
+      `).run(crypto.randomUUID(), userId, stage, score, now);
+
+      const daily = getDailyChallenge(new Date(now));
+      database.prepare(`
+        DELETE FROM challenge_stage_credits
+        WHERE user_id = ? AND challenge_id LIKE 'daily:%' AND challenge_id != ?
+      `).run(userId, daily.challengeId);
+      database.prepare(`
+        DELETE FROM challenge_progress
+        WHERE user_id = ? AND challenge_id LIKE 'daily:%' AND challenge_id != ?
+      `).run(userId, daily.challengeId);
+      recordChallengeStage(userId, daily.challengeId, stage, score, daily, now);
+
+      const seasonal = getSeasonalEvent(new Date(now));
+      if (seasonal.status === "active") {
+        recordChallengeStage(userId, seasonal.id, stage, score, seasonal, now);
+      }
+      database.exec("COMMIT");
+    } catch (error) {
+      database.exec("ROLLBACK");
+      throw error;
     }
-    const nextUnlocked = stage === user.highest_unlocked_stage
-      ? Math.min(MAX_STAGE, stage + 1)
-      : user.highest_unlocked_stage;
-    const now = new Date().toISOString();
-    database.prepare(`
-      UPDATE users
-      SET last_stage = ?, highest_unlocked_stage = ?, last_active_at = ?
-      WHERE id = ?
-    `).run(nextUnlocked, nextUnlocked, now, userId);
-    database.prepare(`
-      INSERT INTO score_events (id, user_id, stage, score, created_at)
-      VALUES (?, ?, ?, ?, ?)
-    `).run(crypto.randomUUID(), userId, stage, score, now);
     return makePublicUser(getUserById(userId));
   }
 
@@ -652,6 +830,7 @@ function createAccountStore(options = {}) {
     logout,
     saveStage,
     completeStage,
+    getChallenges,
     getFriendData,
     searchPlayers,
     saveProfilePhoto,
@@ -676,11 +855,15 @@ module.exports = {
     getImageDimensions,
     profilePhotoUrl,
     makePublicUser,
+    getDailyChallenge,
+    getSeasonalEvent,
     hashPassword,
     verifyPassword,
     PASSWORD_MIN_LENGTH,
     MAX_STAGE,
     TARGET_SCORE,
-    MAX_PROFILE_PHOTO_BYTES
+    MAX_PROFILE_PHOTO_BYTES,
+    CHALLENGE_EVENT_TARGET,
+    CHALLENGE_EVENT_REWARD
   }
 };

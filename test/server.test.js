@@ -7,6 +7,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { after, before, test } = require("node:test");
 const WebSocket = require("ws");
+const { createPostgresTestPool } = require("./postgres-test-pool");
 const { createAccountStore } = require("../accounts");
 const { createBackend } = require("../server");
 
@@ -37,7 +38,7 @@ function connect() {
   });
 }
 
-function nextMessage(client, expectedType) {
+function nextMessage(client, expectedType, timeoutMs = 2_000) {
   const state = clientMessages.get(client);
   const messageIndex = state.messages.findIndex((message) => message.type === expectedType);
   if (messageIndex !== -1) {
@@ -52,14 +53,27 @@ function nextMessage(client, expectedType) {
         if (index !== -1) state.waiters.splice(index, 1);
         const receivedTypes = state.messages.map((message) => message.type).join(", ");
         reject(new Error(`Timed out waiting for ${expectedType}; received: ${receivedTypes || "nothing"}`));
-      }, 2_000)
+      }, timeoutMs)
     };
     state.waiters.push(waiter);
   });
 }
 
+function expectNoMessage(client, unexpectedType) {
+  return assert.rejects(
+    nextMessage(client, unexpectedType, 50),
+    new RegExp(`Timed out waiting for ${unexpectedType}`)
+  );
+}
+
 function send(client, message) {
   client.send(JSON.stringify(message));
+}
+
+function markPlayerReady(roomPlayers, player) {
+  const updates = roomPlayers.map((roomPlayer) => nextMessage(roomPlayer, "room:ready-updated"));
+  send(player, { type: "room:ready-toggle", ready: true });
+  return Promise.all(updates);
 }
 
 async function registerPlayer(name) {
@@ -116,6 +130,68 @@ before(async () => {
 
 after(async () => {
   await backend.close();
+});
+
+test("HTTP and WebSocket routes await PostgreSQL account operations", async () => {
+  const testDatabase = createPostgresTestPool();
+  const postgresBackend = createBackend({
+    host: "127.0.0.1",
+    port: 0,
+    databaseUrl: "postgres://test:test@localhost/patang",
+    databasePool: testDatabase.pool
+  });
+  const address = await postgresBackend.listen();
+  const postgresBaseUrl = `http://127.0.0.1:${address.port}`;
+  let socket;
+  try {
+    const response = await fetch(`${postgresBaseUrl}/api/auth/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        displayName: "Async Database Player",
+        email: "async-postgres@example.test",
+        password: "Test-Player-Password-123"
+      })
+    });
+    assert.equal(response.status, 201);
+    const account = await response.json();
+
+    const profileResponse = await fetch(`${postgresBaseUrl}/api/me`, {
+      headers: { authorization: `Bearer ${account.token}` }
+    });
+    assert.equal(profileResponse.status, 200);
+    assert.equal((await profileResponse.json()).user.id, account.user.id);
+
+    socket = new WebSocket(`ws://127.0.0.1:${address.port}/ws`);
+    const authenticated = new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error("PostgreSQL WebSocket auth timed out.")), 2_000);
+      socket.on("message", (rawMessage) => {
+        const message = JSON.parse(rawMessage.toString());
+        if (message.type === "connected") {
+          socket.send(JSON.stringify({ type: "auth", token: account.token }));
+        } else if (message.type === "authenticated") {
+          clearTimeout(timeout);
+          resolve(message);
+        } else if (message.type === "error") {
+          clearTimeout(timeout);
+          reject(new Error(message.message));
+        }
+      });
+      socket.once("error", (error) => {
+        clearTimeout(timeout);
+        reject(error);
+      });
+    });
+    assert.equal((await authenticated).displayName, "Async Database Player");
+  } finally {
+    if (socket && socket.readyState === WebSocket.OPEN) {
+      const closed = new Promise((resolve) => socket.once("close", resolve));
+      socket.close();
+      await closed;
+    }
+    await postgresBackend.close();
+    await testDatabase.close();
+  }
 });
 
 test("case-insensitive duplicate usernames are rejected even when signups race", async () => {
@@ -253,6 +329,228 @@ test("signup, saved stage progress, and admin player fields work", async () => {
   assert.equal((await overviewAfterLogout.json()).stats.onlinePlayers, 0);
 });
 
+test("account stage progress survives logout and login", async () => {
+  const account = await registerPlayer("Progress Keeper");
+  const post = (path, token, body) => fetch(`${baseUrl}${path}`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${token}`
+    },
+    body: JSON.stringify(body)
+  });
+
+  const firstStage = await post("/api/progress/complete", account.token, { stage: 1, score: 12 });
+  assert.equal(firstStage.status, 200);
+  assert.equal((await firstStage.json()).highestUnlockedStage, 2);
+
+  const secondStage = await post("/api/progress/complete", account.token, { stage: 2, score: 13 });
+  assert.equal(secondStage.status, 200);
+  const completed = await secondStage.json();
+  assert.equal(completed.highestUnlockedStage, 3);
+  assert.equal(completed.lastStage, 3);
+  const challengeStatus = await fetch(`${baseUrl}/api/challenges`, {
+    headers: { authorization: `Bearer ${account.token}` }
+  }).then((response) => response.json());
+  const expectedChallengeBonus = challengeStatus.daily.completed
+    ? challengeStatus.daily.rewardPoints
+    : 0;
+  assert.equal(completed.totalPoints, 25 + expectedChallengeBonus);
+
+  const loggedOut = await post("/api/auth/logout", account.token, {});
+  assert.equal(loggedOut.status, 200);
+
+  const loginResponse = await fetch(`${baseUrl}/api/auth/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      email: account.user.email,
+      password: "Test-Player-Password-123"
+    })
+  });
+  assert.equal(loginResponse.status, 200);
+  const signedIn = await loginResponse.json();
+  assert.equal(signedIn.user.highestUnlockedStage, 3);
+  assert.equal(signedIn.user.lastStage, 3);
+  assert.equal(signedIn.user.totalPoints, 25 + expectedChallengeBonus);
+
+  const meResponse = await fetch(`${baseUrl}/api/me`, {
+    headers: { authorization: `Bearer ${signedIn.token}` }
+  });
+  assert.equal(meResponse.status, 200);
+  assert.equal((await meResponse.json()).user.highestUnlockedStage, 3);
+});
+
+test("daily challenges and seasonal events save account progress and award points once", async () => {
+  const account = await registerPlayer("Challenge Player");
+  const unauthenticatedChallenges = await fetch(`${baseUrl}/api/challenges`);
+  assert.equal(unauthenticatedChallenges.status, 401);
+  const challengesResponse = await fetch(`${baseUrl}/api/challenges`, {
+    headers: { authorization: `Bearer ${account.token}` }
+  });
+  assert.equal(challengesResponse.status, 200);
+  const challenges = await challengesResponse.json();
+  assert.equal(typeof challenges.daily.date, "string");
+  assert.ok(challenges.daily.target === 1 || challenges.daily.target === 2);
+  assert.equal(challenges.daily.progress, 0);
+  assert.equal(challenges.daily.completed, false);
+  assert.equal(challenges.seasonal.id.startsWith("uttarayan:"), true);
+  assert.equal(challenges.seasonal.title.startsWith("Uttarayan "), true);
+  assert.equal(challenges.seasonal.target, 3);
+  assert.equal(challenges.seasonal.rewardPoints, 100);
+  assert.ok(["upcoming", "active"].includes(challenges.seasonal.status));
+
+  const complete = (stage, score) => fetch(`${baseUrl}/api/progress/complete`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${account.token}`
+    },
+    body: JSON.stringify({ stage, score })
+  });
+  const firstScore = Math.max(12, challenges.daily.minimumScore);
+  const firstCompletion = await complete(1, firstScore);
+  assert.equal(firstCompletion.status, 200);
+
+  if (challenges.daily.target === 2) {
+    const sameStageReplay = await complete(1, 12);
+    assert.equal(sameStageReplay.status, 200);
+    const repeatedChallenge = await fetch(`${baseUrl}/api/challenges`, {
+      headers: { authorization: `Bearer ${account.token}` }
+    });
+    assert.equal((await repeatedChallenge.json()).daily.progress, 1);
+    const secondCompletion = await complete(2, 12);
+    assert.equal(secondCompletion.status, 200);
+  }
+
+  const completedChallengesResponse = await fetch(`${baseUrl}/api/challenges`, {
+    headers: { authorization: `Bearer ${account.token}` }
+  });
+  const completedChallenges = await completedChallengesResponse.json();
+  assert.equal(completedChallenges.daily.progress, challenges.daily.target);
+  assert.equal(completedChallenges.daily.completed, true);
+
+  const meResponse = await fetch(`${baseUrl}/api/me`, {
+    headers: { authorization: `Bearer ${account.token}` }
+  });
+  const currentUser = (await meResponse.json()).user;
+  assert.equal(
+    currentUser.totalPoints,
+    firstScore +
+      (challenges.daily.target === 2 ? 24 : 0) +
+      challenges.daily.rewardPoints
+  );
+});
+
+test("Uttarayan event counts different completed stages and grants its reward once", async () => {
+  const store = createAccountStore({
+    databasePath: ":memory:",
+    clock: () => new Date("2027-01-12T12:00:00+05:30")
+  });
+  try {
+    await store.initialize();
+    const account = await store.register({
+      displayName: "Uttarayan Player",
+      email: "uttarayan-player@example.test",
+      password: "Test-Player-Password-123"
+    });
+    const before = store.getChallenges(account.user.id);
+    assert.equal(before.seasonal.status, "active");
+    assert.equal(before.seasonal.startsAt, "2027-01-10T00:00:00+05:30");
+    assert.equal(before.seasonal.endsOn, "2027-01-16");
+
+    store.completeStage(account.user.id, 1, 12);
+    store.completeStage(account.user.id, 1, 12);
+    assert.equal(store.getChallenges(account.user.id).seasonal.progress, 1);
+    store.completeStage(account.user.id, 2, 12);
+    store.completeStage(account.user.id, 3, 12);
+
+    const completed = store.getChallenges(account.user.id).seasonal;
+    assert.equal(completed.progress, 3);
+    assert.equal(completed.completed, true);
+    const pointsAfterReward = store.getUserForToken(account.token).totalPoints;
+    store.completeStage(account.user.id, 3, 12);
+    assert.equal(store.getUserForToken(account.token).totalPoints, pointsAfterReward + 12);
+    assert.equal(store.getChallenges(account.user.id).seasonal.completed, true);
+  } finally {
+    store.close();
+  }
+});
+
+test("admin overview distinguishes logged-in and guest gameplay", async () => {
+  const account = await registerPlayer("Presence Player");
+  const accountSessionId = crypto.randomUUID();
+  const accountPresence = await fetch(`${baseUrl}/api/presence`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${account.token}`
+    },
+    body: JSON.stringify({ sessionId: accountSessionId, playing: true })
+  });
+  assert.equal(accountPresence.status, 200);
+
+  const guestSessionId = crypto.randomUUID();
+  const guestPresence = await fetch(`${baseUrl}/api/presence/guest`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ sessionId: guestSessionId, playing: true })
+  });
+  assert.equal(guestPresence.status, 200);
+
+  const invalidGuestPresence = await fetch(`${baseUrl}/api/presence/guest`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ sessionId: "invalid", playing: true })
+  });
+  assert.equal(invalidGuestPresence.status, 400);
+
+  const adminToken = await loginAdmin();
+  const overviewResponse = await fetch(`${baseUrl}/api/admin/overview`, {
+    headers: { authorization: `Bearer ${adminToken}` }
+  });
+  assert.equal(overviewResponse.status, 200);
+  const overview = await overviewResponse.json();
+  assert.equal(overview.stats.onlinePlayers >= 1, true);
+  assert.equal(overview.stats.playersPlaying, 1);
+  assert.equal(overview.stats.playersInMatches, 0);
+  assert.equal(overview.stats.guestPlayers, 1);
+  const activePlayer = overview.players.find((player) => player.displayName === "Presence Player");
+  assert.equal(activePlayer.playing, true);
+  assert.equal(activePlayer.inRoom, false);
+  assert.equal(overview.guests.length, 1);
+  assert.equal(overview.guests[0].guest, true);
+  assert.equal(overview.guests[0].email, "Not signed in");
+  assert.equal(Object.prototype.hasOwnProperty.call(overview.guests[0], "sessionId"), false);
+
+  const stopAccountPresence = await fetch(`${baseUrl}/api/presence`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${account.token}`
+    },
+    body: JSON.stringify({ sessionId: accountSessionId, playing: false })
+  });
+  assert.equal(stopAccountPresence.status, 200);
+  const stopGuestPresence = await fetch(`${baseUrl}/api/presence/guest`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ sessionId: guestSessionId, playing: false })
+  });
+  assert.equal(stopGuestPresence.status, 200);
+
+  const inactiveOverviewResponse = await fetch(`${baseUrl}/api/admin/overview`, {
+    headers: { authorization: `Bearer ${adminToken}` }
+  });
+  const inactiveOverview = await inactiveOverviewResponse.json();
+  assert.equal(inactiveOverview.stats.playersPlaying, 0);
+  assert.equal(inactiveOverview.stats.guestPlayers, 0);
+  assert.equal(
+    inactiveOverview.players.find((player) => player.displayName === "Presence Player").online,
+    true
+  );
+});
+
 test("players can manage friend requests and view score rankings", async () => {
   const alice = await registerPlayer("Alice Kite");
   const bob = await registerPlayer("Bob Flyer");
@@ -361,7 +659,13 @@ test("players can manage friend requests and view score rankings", async () => {
     body: JSON.stringify({ stage: 1, score: 13 })
   });
   assert.equal(repeatedCompletion.status, 200);
-  assert.equal((await repeatedCompletion.json()).totalPoints, 25);
+  const aliceChallenges = await fetch(`${baseUrl}/api/challenges`, {
+    headers: { authorization: `Bearer ${alice.token}` }
+  }).then((response) => response.json());
+  const expectedPoints = 25 + (
+    aliceChallenges.daily.completed ? aliceChallenges.daily.rewardPoints : 0
+  );
+  assert.equal((await repeatedCompletion.json()).totalPoints, expectedPoints);
 
   for (const period of ["day", "week", "month", "year"]) {
     const leaderboard = await fetch(`${baseUrl}/api/leaderboard?period=${period}`, {
@@ -370,7 +674,7 @@ test("players can manage friend requests and view score rankings", async () => {
     assert.equal(leaderboard.status, 200);
     const result = await leaderboard.json();
     assert.equal(result.yourRank, 1);
-    assert.equal(result.yourPoints, 25);
+    assert.equal(result.yourPoints, expectedPoints);
     assert.equal(result.players[0].isYou, true);
     assert.equal(
       result.players.find((player) => player.displayName === "Bob Flyer").profilePhotoUrl,
@@ -468,6 +772,9 @@ test("account sessions and stage progress persist across backend restarts", asyn
       body: JSON.stringify({ stage: 1, score: 12 })
     });
     assert.equal(completed.status, 200);
+    const savedChallenges = await fetch(`${firstUrl}/api/challenges`, {
+      headers: { authorization: `Bearer ${registered.token}` }
+    }).then((response) => response.json());
     await app.close();
     app = null;
 
@@ -480,7 +787,18 @@ test("account sessions and stage progress persist across backend restarts", asyn
     const { user } = await restored.json();
     assert.equal(user.lastStage, 2);
     assert.equal(user.highestUnlockedStage, 2);
-    assert.equal(user.totalPoints, 12);
+    const restoredChallenges = await fetch(`http://127.0.0.1:${address.port}/api/challenges`, {
+      headers: { authorization: `Bearer ${registered.token}` }
+    });
+    assert.equal(restoredChallenges.status, 200);
+    const challengeStatus = (await restoredChallenges.json()).daily;
+    assert.equal(challengeStatus.challengeId, savedChallenges.daily.challengeId);
+    assert.equal(challengeStatus.progress, savedChallenges.daily.progress);
+    assert.equal(challengeStatus.completed, savedChallenges.daily.completed);
+    assert.equal(
+      user.totalPoints,
+      12 + (challengeStatus.completed ? challengeStatus.rewardPoints : 0)
+    );
   } finally {
     if (app) await app.close();
     fs.rmSync(dataDirectory, { recursive: true, force: true });
@@ -490,17 +808,15 @@ test("account sessions and stage progress persist across backend restarts", asyn
 test("a private room connects two players and relays game input", async (t) => {
   const hostAccount = await registerPlayer("Host");
   const joinerAccount = await registerPlayer("Joiner");
-  for (const account of [hostAccount, joinerAccount]) {
-    const progress = await fetch(`${baseUrl}/api/progress/complete`, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${account.token}`,
-        "content-type": "application/json"
-      },
-      body: JSON.stringify({ stage: 1, score: 12 })
-    });
-    assert.equal(progress.status, 200);
-  }
+  const hostProgress = await fetch(`${baseUrl}/api/progress/complete`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${hostAccount.token}`,
+      "content-type": "application/json"
+    },
+    body: JSON.stringify({ stage: 1, score: 12 })
+  });
+  assert.equal(hostProgress.status, 200);
   const host = await connect();
   const joiner = await connect();
   t.after(() => {
@@ -509,18 +825,37 @@ test("a private room connects two players and relays game input", async (t) => {
   });
 
   const hostAuth = await authenticateSocket(host, hostAccount.token);
-  await authenticateSocket(joiner, joinerAccount.token);
+  const joinerAuth = await authenticateSocket(joiner, joinerAccount.token);
   assert.equal(hostAuth.highestUnlockedStage, 2);
+  assert.equal(joinerAuth.highestUnlockedStage, 1);
   send(host, { type: "room:create", stageNumber: 3 });
   const lockedStage = await nextMessage(host, "error");
   assert.equal(lockedStage.code, "STAGE_LOCKED");
   send(host, { type: "room:create", stageNumber: 2 });
   const created = await nextMessage(host, "room:created");
   assert.equal(created.stageNumber, 2);
-  const soloReady = await nextMessage(host, "room:ready");
-  assert.equal(soloReady.playerCount, 1);
-  assert.equal(soloReady.playerIndex, 0);
+  assert.equal(created.roomStatus, "waiting");
+  await expectNoMessage(host, "room:ready");
   send(joiner, { type: "room:join", roomCode: created.roomCode.toLowerCase() });
+  const [hostWaiting, joinerWaiting] = await Promise.all([
+    nextMessage(host, "room:lobby-joined"),
+    nextMessage(joiner, "room:lobby-joined")
+  ]);
+  assert.equal(hostWaiting.playerCount, 2);
+  assert.equal(joinerWaiting.roomStatus, "waiting");
+  send(host, { type: "room:start" });
+  const notReadyError = await nextMessage(host, "error");
+  assert.equal(notReadyError.code, "PLAYERS_NOT_READY");
+  await expectNoMessage(host, "room:ready");
+  const [hostReadyState, joinerWaitingState] = await markPlayerReady([host, joiner], host);
+  assert.equal(hostReadyState.players[0].ready, true);
+  assert.equal(joinerWaitingState.players[0].ready, true);
+  await markPlayerReady([host, joiner], joiner);
+  send(joiner, { type: "room:start" });
+  const hostOnlyError = await nextMessage(joiner, "error");
+  assert.equal(hostOnlyError.code, "HOST_ONLY");
+  await expectNoMessage(host, "room:ready");
+  send(host, { type: "room:start" });
   const hostReady = await nextMessage(host, "room:ready");
   const joinerReady = await nextMessage(joiner, "room:ready");
   assert.equal(hostReady.playerIndex, 0);
@@ -551,6 +886,89 @@ test("a private room connects two players and relays game input", async (t) => {
   send(joiner, { type: "room:create", stageNumber: 1 });
   const rejoinedRoom = await nextMessage(joiner, "room:created");
   assert.equal(rejoinedRoom.players.length, 1);
+});
+
+test("open rooms are listed and password-protected rooms require the right password", async (t) => {
+  const openHostAccount = await registerPlayer("OpenHost");
+  const protectedHostAccount = await registerPlayer("ProtectedHost");
+  const openJoinerAccount = await registerPlayer("OpenJoiner");
+  const protectedJoinerAccount = await registerPlayer("ProtectedJoiner");
+  const openHost = await connect();
+  const protectedHost = await connect();
+  const openJoiner = await connect();
+  const protectedJoiner = await connect();
+  const sockets = [openHost, protectedHost, openJoiner, protectedJoiner];
+  t.after(() => sockets.forEach((socket) => socket.terminate()));
+
+  await Promise.all([
+    authenticateSocket(openHost, openHostAccount.token),
+    authenticateSocket(protectedHost, protectedHostAccount.token),
+    authenticateSocket(openJoiner, openJoinerAccount.token),
+    authenticateSocket(protectedJoiner, protectedJoinerAccount.token)
+  ]);
+  await Promise.all(sockets.map(async (socket) => {
+    const initialRooms = await nextMessage(socket, "rooms:list");
+    assert.deepEqual(initialRooms.rooms, []);
+  }));
+
+  send(openHost, { type: "room:create", stageNumber: 1 });
+  const openRoom = await nextMessage(openHost, "room:created");
+  assert.equal(openRoom.hasPassword, false);
+
+  send(protectedHost, { type: "room:create", stageNumber: 1, password: "abc" });
+  const invalidPassword = await nextMessage(protectedHost, "error");
+  assert.equal(invalidPassword.code, "INVALID_ROOM_PASSWORD");
+  send(protectedHost, { type: "room:create", stageNumber: 1, password: "kite-room-9" });
+  const protectedRoom = await nextMessage(protectedHost, "room:created");
+  assert.equal(protectedRoom.hasPassword, true);
+
+  send(protectedJoiner, { type: "rooms:list" });
+  const roomList = await nextMessage(protectedJoiner, "rooms:list");
+  assert.equal(roomList.rooms.some((room) => room.roomCode === openRoom.roomCode), true);
+  assert.equal(roomList.rooms.some((room) => room.roomCode === protectedRoom.roomCode), false);
+  assert.equal(Object.hasOwn(roomList.rooms[0], "passwordHash"), false);
+
+  send(protectedJoiner, { type: "room:join", roomCode: protectedRoom.roomCode });
+  const missingPassword = await nextMessage(protectedJoiner, "error");
+  assert.equal(missingPassword.code, "ROOM_PASSWORD_REQUIRED");
+  send(protectedJoiner, {
+    type: "room:join",
+    roomCode: protectedRoom.roomCode,
+    password: "wrong-password"
+  });
+  const incorrectPassword = await nextMessage(protectedJoiner, "error");
+  assert.equal(incorrectPassword.code, "ROOM_PASSWORD_INVALID");
+  send(protectedJoiner, {
+    type: "room:join",
+    roomCode: protectedRoom.roomCode,
+    password: "kite-room-9"
+  });
+  const protectedJoin = await nextMessage(protectedJoiner, "room:lobby-joined");
+  assert.equal(protectedJoin.roomCode, protectedRoom.roomCode);
+
+  send(openJoiner, { type: "room:join", roomCode: openRoom.roomCode });
+  const openJoin = await nextMessage(openJoiner, "room:lobby-joined");
+  assert.equal(openJoin.roomCode, openRoom.roomCode);
+});
+
+test("a private room host can start the Festival game alone", async (t) => {
+  const account = await registerPlayer("SoloHost");
+  const socket = await connect();
+  t.after(() => socket.terminate());
+
+  await authenticateSocket(socket, account.token);
+  send(socket, { type: "room:create", stageNumber: 1 });
+  const created = await nextMessage(socket, "room:created");
+  await expectNoMessage(socket, "room:ready");
+  send(socket, { type: "room:start" });
+  const notReadyError = await nextMessage(socket, "error");
+  assert.equal(notReadyError.code, "PLAYERS_NOT_READY");
+  await markPlayerReady([socket], socket);
+  send(socket, { type: "room:start" });
+  const ready = await nextMessage(socket, "room:ready");
+  assert.equal(ready.roomCode, created.roomCode);
+  assert.equal(ready.playerCount, 1);
+  assert.equal(ready.playerIndex, 0);
 });
 
 test("random matchmaking pairs waiting players", async (t) => {
@@ -593,16 +1011,35 @@ test("private rooms relay Festival player state, controls, and cuts to the full 
   await authenticateSocket(second, secondAccount.token);
   send(first, { type: "room:create", stageNumber: 1 });
   const created = await nextMessage(first, "room:created");
-  await nextMessage(first, "room:ready");
+  await expectNoMessage(first, "room:ready");
+  send(second, { type: "room:join", roomCode: created.roomCode });
+  await Promise.all([
+    nextMessage(first, "room:lobby-joined"),
+    nextMessage(second, "room:lobby-joined")
+  ]);
+  await markPlayerReady([first, second], first);
+  await markPlayerReady([first, second], second);
+  send(first, { type: "room:start" });
+  await Promise.all([
+    nextMessage(first, "room:ready"),
+    nextMessage(second, "room:ready")
+  ]);
+  const hostChat = nextMessage(first, "room:chat");
+  const guestChat = nextMessage(second, "room:chat");
+  send(first, { type: "room:chat", messageKey: "nice_kite" });
+  const [hostChatMessage, guestChatMessage] = await Promise.all([hostChat, guestChat]);
+  assert.equal(hostChatMessage.messageKey, "nice_kite");
+  assert.equal(guestChatMessage.displayName, "FestivalHost");
+  send(second, { type: "room:chat", messageKey: "free-text-is-not-allowed" });
+  const invalidChat = await nextMessage(second, "error");
+  assert.equal(invalidChat.code, "INVALID_CHAT_MESSAGE");
+
   const firstGame = nextMessage(first, "game:legacy:event");
   send(first, { type: "game:legacy:join" });
   const firstGameState = await firstGame;
   assert.equal(firstGameState.event, "game");
   assert.equal(firstGameState.args[0].FestivalHost.name, "FestivalHost");
 
-  send(second, { type: "room:join", roomCode: created.roomCode });
-  await nextMessage(first, "room:ready");
-  await nextMessage(second, "room:ready");
   const newPlayer = nextMessage(first, "game:legacy:event");
   const secondGame = nextMessage(second, "game:legacy:event");
   send(second, { type: "game:legacy:join" });
@@ -641,14 +1078,12 @@ test("a private room accepts 10 players and rejects an 11th", async (t) => {
 
   send(sockets[0], { type: "room:create", stageNumber: 1 });
   const created = await nextMessage(sockets[0], "room:created");
-  const soloReady = await nextMessage(sockets[0], "room:ready");
-  assert.equal(soloReady.playerCount, 1);
+  await expectNoMessage(sockets[0], "room:ready");
 
   send(sockets[1], { type: "room:join", roomCode: created.roomCode });
-  const hostReady = await nextMessage(sockets[0], "room:ready");
-  const joinerReady = await nextMessage(sockets[1], "room:ready");
-  assert.equal(hostReady.playerIndex, 0);
-  assert.equal(joinerReady.playerIndex, 1);
+  const firstLobby = await nextMessage(sockets[1], "room:lobby-joined");
+  assert.equal(firstLobby.playerCount, 2);
+  assert.equal(firstLobby.roomStatus, "waiting");
 
   for (let index = 2; index < 10; index += 1) {
     send(sockets[index], { type: "room:join", roomCode: created.roomCode });
@@ -657,6 +1092,15 @@ test("a private room accepts 10 players and rejects an 11th", async (t) => {
     assert.equal(lobbyUpdate.players.length, index + 1);
     assert.equal(new Set(lobbyUpdate.players.map((player) => player.playerId)).size, index + 1);
   }
+
+  for (let index = 0; index < sockets.length; index += 1) {
+    const updates = await markPlayerReady(sockets, sockets[index]);
+    assert.equal(updates[0].players.filter((player) => player.ready).length, index + 1);
+  }
+
+  send(sockets[0], { type: "room:start" });
+  const readyMessages = await Promise.all(sockets.map((socket) => nextMessage(socket, "room:ready")));
+  assert.equal(readyMessages.every((message) => message.playerCount === 10), true);
 
   const secondPlayerInput = nextMessage(sockets[1], "game:input");
   const tenthPlayerInput = nextMessage(sockets[9], "game:input");

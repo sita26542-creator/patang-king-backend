@@ -10,12 +10,19 @@ const { AccountError, MAX_PROFILE_PHOTO_BYTES, createAccountStore } = require(".
 const ROOM_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const ROOM_CODE_LENGTH = 6;
 const MAX_ROOM_PLAYERS = 10;
+const MIN_ROOM_PASSWORD_LENGTH = 4;
+const MAX_ROOM_PASSWORD_LENGTH = 64;
+const MAX_LISTED_ROOMS = 25;
 const MAX_CLIENT_MESSAGE_BYTES = 8 * 1024;
 const MAX_HTTP_BODY_BYTES = 16 * 1024;
 const MAX_PROFILE_PHOTO_BODY_BYTES = Math.ceil(MAX_PROFILE_PHOTO_BYTES / 3) * 4 + 1024;
+const QUICK_CHAT_MESSAGE_KEYS = new Set(["ready", "nice_kite", "great_cut", "good_game", "one_more"]);
+const QUICK_CHAT_COOLDOWN_MS = 1_000;
 const AUTH_RATE_WINDOW_MS = 60_000;
 const AUTH_RATE_LIMIT = 10;
 const HEARTBEAT_INTERVAL_MS = 30_000;
+const PRESENCE_TTL_MS = 60_000;
+const PRESENCE_SESSION_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function createBackend(options = {}) {
   const host = options.host || process.env.HOST || "127.0.0.1";
@@ -40,6 +47,8 @@ function createBackend(options = {}) {
   const queue = [];
   const clients = new Set();
   const playerPresence = new Map();
+  const playerPlaySessions = new Map();
+  const guestPresence = new Map();
   const authRateLimits = new Map();
 
   function enforceAuthRateLimit(request) {
@@ -134,14 +143,25 @@ function createBackend(options = {}) {
 
   async function getAdminOverview() {
     const now = Date.now();
-    const activeSince = now - 60_000;
+    const activeSince = now - PRESENCE_TTL_MS;
     for (const [userId, lastSeen] of playerPresence) {
       if (lastSeen < activeSince) playerPresence.delete(userId);
+    }
+    for (const [sessionKey, session] of playerPlaySessions) {
+      if (session.lastSeen < activeSince) playerPlaySessions.delete(sessionKey);
+    }
+    for (const [sessionId, lastSeen] of guestPresence) {
+      if (lastSeen < activeSince) guestPresence.delete(sessionId);
     }
 
     const onlinePlayerIds = new Set(playerPresence.keys());
     const liveRooms = Array.from(rooms.values()).filter((room) => room.status === "playing");
     const playingPlayerIds = new Set();
+    const roomPlayerIds = new Set();
+    for (const session of playerPlaySessions.values()) {
+      onlinePlayerIds.add(session.userId);
+      playingPlayerIds.add(session.userId);
+    }
     for (const client of clients) {
       if (client.account && client.account.role === "player") onlinePlayerIds.add(client.account.id);
     }
@@ -150,6 +170,7 @@ function createBackend(options = {}) {
         if (player.client.account && player.client.account.role === "player") {
           onlinePlayerIds.add(player.client.account.id);
           playingPlayerIds.add(player.client.account.id);
+          roomPlayerIds.add(player.client.account.id);
         }
       }
     }
@@ -158,10 +179,20 @@ function createBackend(options = {}) {
       accountStore.listPlayers(),
       accountStore.countPlayers()
     ]);
+    const guests = Array.from(guestPresence.values()).map((lastSeen, index) => ({
+      displayName: "Guest player " + (index + 1),
+      email: "Not signed in",
+      lastActive: new Date(lastSeen).toISOString(),
+      online: true,
+      playing: true,
+      guest: true
+    }));
     return {
       stats: {
         onlinePlayers: onlinePlayerIds.size,
-        playersInMatches: playingPlayerIds.size,
+        playersPlaying: playingPlayerIds.size,
+        guestPlayers: guests.length,
+        playersInMatches: roomPlayerIds.size,
         liveMatches: liveRooms.length,
         waitingPlayers: new Set(queue
           .filter((client) => client.account && client.account.role === "player")
@@ -174,8 +205,10 @@ function createBackend(options = {}) {
         email: player.email,
         lastActive: player.lastActive,
         online: onlinePlayerIds.has(player.id),
-        playing: playingPlayerIds.has(player.id)
-      }))
+        playing: playingPlayerIds.has(player.id),
+        inRoom: roomPlayerIds.has(player.id)
+      })),
+      guests
     };
   }
 
@@ -249,7 +282,12 @@ function createBackend(options = {}) {
       }
       if (requestUrl.pathname === "/api/auth/logout") {
         const user = await requireUser(request);
-        if (user.role === "player") playerPresence.delete(user.id);
+        if (user.role === "player") {
+          playerPresence.delete(user.id);
+          for (const [sessionKey, session] of playerPlaySessions) {
+            if (session.userId === user.id) playerPlaySessions.delete(sessionKey);
+          }
+        }
         await accountStore.logout(getBearerToken(request));
         sendJson(response, 200, { ok: true, userId: user.id }, origin);
         return;
@@ -266,7 +304,40 @@ function createBackend(options = {}) {
       }
       if (requestUrl.pathname === "/api/presence") {
         const user = await requireUser(request);
-        markPlayerActive(user);
+        if (Object.prototype.hasOwnProperty.call(body, "playing") ||
+            Object.prototype.hasOwnProperty.call(body, "sessionId")) {
+          if (
+            typeof body.playing !== "boolean" ||
+            typeof body.sessionId !== "string" ||
+            !PRESENCE_SESSION_ID_PATTERN.test(body.sessionId)
+          ) {
+            throw new AccountError(400, "INVALID_PRESENCE", "Playing presence requires a valid session ID and boolean state.");
+          }
+          const sessionKey = user.id + ":" + body.sessionId;
+          if (body.playing && user.role === "player") {
+            playerPlaySessions.set(sessionKey, { userId: user.id, lastSeen: Date.now() });
+          } else {
+            playerPlaySessions.delete(sessionKey);
+          }
+        }
+        sendJson(response, 200, { ok: true }, origin);
+        return;
+      }
+      if (requestUrl.pathname === "/api/presence/guest") {
+        if (
+          typeof body.sessionId !== "string" ||
+          !PRESENCE_SESSION_ID_PATTERN.test(body.sessionId) ||
+          typeof body.playing !== "boolean"
+        ) {
+          throw new AccountError(400, "INVALID_PRESENCE", "Guest presence requires a valid session ID and boolean state.");
+        }
+        const now = Date.now();
+        const activeSince = now - PRESENCE_TTL_MS;
+        for (const [sessionId, lastSeen] of guestPresence) {
+          if (lastSeen < activeSince) guestPresence.delete(sessionId);
+        }
+        if (body.playing) guestPresence.set(body.sessionId, now);
+        else guestPresence.delete(body.sessionId);
         sendJson(response, 200, { ok: true }, origin);
         return;
       }
@@ -348,6 +419,11 @@ function createBackend(options = {}) {
       }, origin);
       return;
     }
+    if (request.method === "GET" && requestUrl.pathname === "/api/challenges") {
+      const user = await requirePlayer(request);
+      sendJson(response, 200, await accountStore.getChallenges(user.id), origin);
+      return;
+    }
     if (request.method === "GET" && requestUrl.pathname === "/api/leaderboard") {
       const user = await requirePlayer(request);
       const period = requestUrl.searchParams.get("period") || "day";
@@ -403,14 +479,14 @@ function createBackend(options = {}) {
   server.on("upgrade", (request, socket, head) => {
     const requestUrl = new URL(request.url, `http://${request.headers.host || "localhost"}`);
     if (requestUrl.pathname !== "/ws") {
-      socket.write("HTTP/1.1 404 Not Found\nConnection: close\n\n");
+      socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
       socket.destroy();
       return;
     }
 
     const origin = request.headers.origin;
     if (origin && !allowedOrigins.has(origin)) {
-      socket.write("HTTP/1.1 403 Forbidden\nConnection: close\n\n");
+      socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
       socket.destroy();
       return;
     }
@@ -445,12 +521,17 @@ function createBackend(options = {}) {
     return roomCode;
   }
 
-  function makeRoom(roomCode, players, status, stageNumber = 1) {
+  function makeRoom(roomCode, players, status, stageNumber = 1, password = "") {
+    const passwordSalt = password ? crypto.randomBytes(16) : null;
     const room = {
       roomCode,
       players,
       status,
       stageNumber,
+      passwordSalt,
+      passwordHash: passwordSalt ? crypto.scryptSync(password, passwordSalt, 32) : null,
+      hostPlayerId: players[0] && players[0].playerId,
+      readyPlayerIds: new Set(),
       legacyPlayers: new Map(),
       legacyScores: new Map()
     };
@@ -463,11 +544,43 @@ function createBackend(options = {}) {
     return room;
   }
 
+  function getOpenRooms() {
+    return Array.from(rooms.values())
+      .filter((room) => room.status === "waiting" && !room.passwordHash &&
+        room.players.length < MAX_ROOM_PLAYERS)
+      .slice(0, MAX_LISTED_ROOMS)
+      .map((room) => ({
+        roomCode: room.roomCode,
+        stageNumber: room.stageNumber,
+        playerCount: room.players.length,
+        maxPlayers: MAX_ROOM_PLAYERS,
+        hostName: room.players[0] && room.players[0].client.account.displayName
+      }));
+  }
+
+  function sendOpenRooms(client) {
+    send(client, { type: "rooms:list", rooms: getOpenRooms() });
+  }
+
+  function broadcastOpenRooms() {
+    const openRooms = getOpenRooms();
+    for (const client of clients) {
+      if (client.account) send(client, { type: "rooms:list", rooms: openRooms });
+    }
+  }
+
+  function roomPasswordMatches(room, password) {
+    if (!room.passwordHash || typeof password !== "string") return false;
+    const candidate = crypto.scryptSync(password, room.passwordSalt, room.passwordHash.length);
+    return crypto.timingSafeEqual(candidate, room.passwordHash);
+  }
+
   function getRoomPlayers(room) {
     return room.players.map((player, index) => ({
       playerId: player.playerId,
       displayName: player.client.account.displayName,
-      playerIndex: index
+      playerIndex: index,
+      ready: room.readyPlayerIds.has(player.playerId)
     }));
   }
 
@@ -483,10 +596,15 @@ function createBackend(options = {}) {
     const playerIndex = room.players.findIndex((player) => player.client === client);
     if (playerIndex === -1) return;
     removeLegacyPlayer(room, client);
+    room.readyPlayerIds.delete(client.playerId);
     room.players.splice(playerIndex, 1);
     if (!room.players.length) {
       rooms.delete(roomCode);
+      broadcastOpenRooms();
       return;
+    }
+    if (room.hostPlayerId === client.playerId) {
+      room.hostPlayerId = room.players[0].playerId;
     }
     room.players.forEach((player, index) => {
       player.client.playerIndex = index;
@@ -495,28 +613,54 @@ function createBackend(options = {}) {
         roomCode,
         reason,
         playerCount: room.players.length,
-        players: room.players.map((entry) => ({
-          playerId: entry.playerId,
-          displayName: entry.client.account.displayName,
-          playerIndex: entry.client.playerIndex
-        }))
+        hostPlayerId: room.hostPlayerId,
+        roomStatus: room.status,
+        players: getRoomPlayers(room)
       });
     });
+    broadcastOpenRooms();
   }
 
-  function sendLobbyUpdate(room, joinedName) {
+  function sendLobbyUpdate(room, joinedName, type = "room:lobby-joined") {
     const players = getRoomPlayers(room);
     for (const player of room.players) {
       send(player.client, {
-        type: "room:lobby-joined",
+        type,
         roomCode: room.roomCode,
         stageNumber: room.stageNumber,
+        roomStatus: room.status,
+        hostPlayerId: room.hostPlayerId,
         playerCount: room.players.length,
         joinedName,
         playerId: player.playerId,
         players
       });
     }
+  }
+
+  function sendRoomReady(room, player) {
+    const opponent = room.players.find((other) => other.client !== player.client);
+    send(player.client, {
+      type: "room:ready",
+      roomCode: room.roomCode,
+      stageNumber: room.stageNumber,
+      playerId: player.playerId,
+      playerIndex: player.client.playerIndex,
+      playerCount: room.players.length,
+      players: getRoomPlayers(room),
+      hostPlayerId: room.hostPlayerId,
+      opponentId: opponent && opponent.playerId,
+      displayName: player.client.account.displayName,
+      opponentName: opponent && opponent.client.account.displayName
+    });
+  }
+
+  function startRoom(room) {
+    if (!room.players.every((player) => room.readyPlayerIds.has(player.playerId))) return false;
+    room.status = "playing";
+    room.players.forEach((player) => sendRoomReady(room, player));
+    broadcastOpenRooms();
+    return true;
   }
 
   function getLegacyScore(room) {
@@ -748,6 +892,7 @@ function createBackend(options = {}) {
         role: user.role,
         highestUnlockedStage: user.highestUnlockedStage
       });
+      sendOpenRooms(client);
       return;
     }
 
@@ -759,6 +904,10 @@ function createBackend(options = {}) {
     switch (message.type) {
       case "queue:join":
         enterQueue(client);
+        break;
+
+      case "rooms:list":
+        sendOpenRooms(client);
         break;
 
       case "queue:leave":
@@ -791,30 +940,101 @@ function createBackend(options = {}) {
           sendError(client, "STAGE_LOCKED", "Choose a stage you have unlocked.");
           return;
         }
+        const password = message.password === undefined ? "" : message.password;
+        if (typeof password !== "string" ||
+          (password.length > 0 &&
+            (password.length < MIN_ROOM_PASSWORD_LENGTH || password.length > MAX_ROOM_PASSWORD_LENGTH))) {
+          sendError(
+            client,
+            "INVALID_ROOM_PASSWORD",
+            `Room passwords must be ${MIN_ROOM_PASSWORD_LENGTH}-${MAX_ROOM_PASSWORD_LENGTH} characters.`
+          );
+          return;
+        }
         removeFromQueue(client);
         const roomCode = createRoomCode();
         const playerId = client.playerId;
-        const room = makeRoom(roomCode, [{ client, playerId }], "playing", stageNumber);
+        const room = makeRoom(roomCode, [{ client, playerId }], "waiting", stageNumber, password);
         send(client, {
           type: "room:created",
           roomCode,
           stageNumber: room.stageNumber,
+          hasPassword: Boolean(room.passwordHash),
+          roomStatus: room.status,
+          hostPlayerId: room.hostPlayerId,
           playerCount: room.players.length,
           players: getRoomPlayers(room),
           playerId,
           playerIndex: 0,
           displayName: client.account.displayName
         });
-        send(client, {
-          type: "room:ready",
-          roomCode,
-          stageNumber: room.stageNumber,
-          playerId,
-          playerIndex: 0,
-          playerCount: 1,
-          players: getRoomPlayers(room),
-          displayName: client.account.displayName
-        });
+        broadcastOpenRooms();
+        break;
+      }
+
+      case "room:start": {
+        const room = client.roomCode && rooms.get(client.roomCode);
+        if (!room) {
+          sendError(client, "ROOM_NOT_FOUND", "Create or join a room before starting it.");
+          return;
+        }
+        if (room.hostPlayerId !== client.playerId) {
+          sendError(client, "HOST_ONLY", "Only the room host can start the Festival game.");
+          return;
+        }
+        if (room.status !== "waiting") {
+          sendError(client, "ROOM_ALREADY_STARTED", "This room has already started.");
+          return;
+        }
+        if (!room.players.every((player) => room.readyPlayerIds.has(player.playerId))) {
+          sendError(client, "PLAYERS_NOT_READY", "Every player must be ready before the host can start.");
+          return;
+        }
+        startRoom(room);
+        break;
+      }
+
+      case "room:ready-toggle": {
+        const room = client.roomCode && rooms.get(client.roomCode);
+        if (!room || room.status !== "waiting") {
+          sendError(client, "ROOM_NOT_WAITING", "Ready status is only available in a waiting room.");
+          return;
+        }
+        if (typeof message.ready !== "boolean") {
+          sendError(client, "INVALID_READY_STATUS", "Ready status must be true or false.");
+          return;
+        }
+        if (message.ready) room.readyPlayerIds.add(client.playerId);
+        else room.readyPlayerIds.delete(client.playerId);
+        sendLobbyUpdate(room, undefined, "room:ready-updated");
+        break;
+      }
+
+      case "room:chat": {
+        const room = client.roomCode && rooms.get(client.roomCode);
+        if (!room || room.status !== "playing") {
+          sendError(client, "NOT_IN_ACTIVE_MATCH", "Quick chat is only available during a Festival match.");
+          return;
+        }
+        if (!QUICK_CHAT_MESSAGE_KEYS.has(message.messageKey)) {
+          sendError(client, "INVALID_CHAT_MESSAGE", "Choose a quick-chat message from the list.");
+          return;
+        }
+        const now = Date.now();
+        if (now - client.lastQuickChatAt < QUICK_CHAT_COOLDOWN_MS) {
+          sendError(client, "CHAT_RATE_LIMITED", "Wait a moment before sending another quick-chat message.");
+          return;
+        }
+        client.lastQuickChatAt = now;
+        for (const player of room.players) {
+          send(player.client, {
+            type: "room:chat",
+            playerId: client.playerId,
+            displayName: client.account.displayName,
+            messageKey: message.messageKey,
+            sentAt: now
+          });
+        }
         break;
       }
 
@@ -837,29 +1057,29 @@ function createBackend(options = {}) {
           sendError(client, "ROOM_NOT_AVAILABLE", "That room is not available.");
           return;
         }
+        if (room.passwordHash) {
+          if (typeof message.password !== "string" || !message.password) {
+            sendError(client, "ROOM_PASSWORD_REQUIRED", "Enter this room's password to join.");
+            return;
+          }
+          if (message.password.length < MIN_ROOM_PASSWORD_LENGTH ||
+            message.password.length > MAX_ROOM_PASSWORD_LENGTH) {
+            sendError(client, "ROOM_PASSWORD_INVALID", "That room password is incorrect.");
+            return;
+          }
+          if (!roomPasswordMatches(room, message.password)) {
+            sendError(client, "ROOM_PASSWORD_INVALID", "That room password is incorrect.");
+            return;
+          }
+        }
 
         removeFromQueue(client);
         room.players.push({ client, playerId: client.playerId });
         client.roomCode = roomCode;
         client.playerIndex = room.players.length - 1;
-        if (room.players.length === 2) {
-          room.players.forEach((player) => {
-            send(player.client, {
-              type: "room:ready",
-              roomCode,
-              stageNumber: room.stageNumber,
-              playerId: player.playerId,
-              playerIndex: player.client.playerIndex,
-              playerCount: room.players.length,
-              players: getRoomPlayers(room),
-              opponentId: room.players.find((other) => other.client !== player.client).playerId,
-              displayName: player.client.account.displayName,
-              opponentName: room.players.find((other) => other.client !== player.client).client.account.displayName
-            });
-          });
-        } else {
-          sendLobbyUpdate(room, client.account.displayName);
-        }
+        sendLobbyUpdate(room, client.account.displayName);
+        broadcastOpenRooms();
+        if (room.status === "playing") sendRoomReady(room, room.players[room.players.length - 1]);
         break;
       }
 
@@ -904,6 +1124,7 @@ function createBackend(options = {}) {
     client.playerId = crypto.randomUUID();
     client.account = null;
     client.inQueue = false;
+    client.lastQuickChatAt = 0;
     client.isAlive = true;
     clients.add(client);
     client.authTimeout = setTimeout(() => {

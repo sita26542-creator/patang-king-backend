@@ -10,6 +10,8 @@ const {
   validateEmail,
   profilePhotoUrl,
   makePublicUser,
+  getDailyChallenge,
+  getSeasonalEvent,
   hashPassword,
   verifyPassword,
   PASSWORD_MIN_LENGTH,
@@ -56,6 +58,22 @@ const SCHEMA = [
     created_at TEXT NOT NULL
   )`,
   "CREATE INDEX IF NOT EXISTS score_events_time_idx ON score_events(created_at, user_id)",
+  `CREATE TABLE IF NOT EXISTS challenge_progress (
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    challenge_id TEXT NOT NULL,
+    progress INTEGER NOT NULL DEFAULT 0 CHECK (progress >= 0),
+    completed_at TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, challenge_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS challenge_stage_credits (
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    challenge_id TEXT NOT NULL,
+    stage INTEGER NOT NULL CHECK (stage BETWEEN 1 AND ${MAX_STAGE}),
+    score INTEGER NOT NULL CHECK (score BETWEEN ${TARGET_SCORE} AND 10000),
+    credited_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, challenge_id, stage)
+  )`,
   `CREATE TABLE IF NOT EXISTS friend_links (
     requester_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     recipient_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -264,6 +282,71 @@ function createPostgresAccountStore(options = {}) {
     return makePublicUser(await getUserById(userId));
   }
 
+  async function recordChallengeStage(userId, challengeId, stage, score, challenge, now, client) {
+    if (score < challenge.minimumScore) return;
+    const progress = await get(`
+      SELECT completed_at FROM challenge_progress
+      WHERE user_id = $1 AND challenge_id = $2
+    `, [userId, challengeId], client);
+    if (progress && progress.completed_at) return;
+
+    const credit = await run(`
+      INSERT INTO challenge_stage_credits (user_id, challenge_id, stage, score, credited_at)
+      VALUES ($1, $2, $3, $4, $5)
+      ON CONFLICT DO NOTHING
+    `, [userId, challengeId, stage, score, now], client);
+    if (credit.rowCount === 0) return;
+
+    const credited = await get(`
+      SELECT COUNT(*) AS count FROM challenge_stage_credits
+      WHERE user_id = $1 AND challenge_id = $2
+    `, [userId, challengeId], client);
+    const nextProgress = Math.min(challenge.target, Number(credited.count));
+    const completedAt = nextProgress >= challenge.target ? now : null;
+    await run(`
+      INSERT INTO challenge_progress (user_id, challenge_id, progress, completed_at, updated_at)
+      VALUES ($1, $2, $3, $4, $5)
+      ON CONFLICT(user_id, challenge_id) DO UPDATE SET
+        progress = EXCLUDED.progress,
+        completed_at = COALESCE(challenge_progress.completed_at, EXCLUDED.completed_at),
+        updated_at = EXCLUDED.updated_at
+    `, [userId, challengeId, nextProgress, completedAt, now], client);
+
+    if (completedAt) {
+      await run(`
+        INSERT INTO score_events (id, user_id, stage, score, created_at)
+        VALUES ($1, $2, $3, $4, $5)
+      `, [crypto.randomUUID(), userId, stage, challenge.rewardPoints, now], client);
+    }
+  }
+
+  async function getChallengeStatus(userId, challengeId) {
+    const progress = await get(`
+      SELECT progress, completed_at FROM challenge_progress
+      WHERE user_id = $1 AND challenge_id = $2
+    `, [userId, challengeId]);
+    return {
+      progress: progress ? Number(progress.progress) : 0,
+      completed: Boolean(progress && progress.completed_at),
+      completedAt: progress ? progress.completed_at : null
+    };
+  }
+
+  async function getChallenges(userId) {
+    const now = clock();
+    const daily = getDailyChallenge(now);
+    const seasonal = getSeasonalEvent(now);
+    const [dailyStatus, seasonalStatus] = await Promise.all([
+      getChallengeStatus(userId, daily.challengeId),
+      getChallengeStatus(userId, seasonal.id)
+    ]);
+    return {
+      daily: { ...daily, ...dailyStatus },
+      seasonal: { ...seasonal, ...seasonalStatus },
+      updatedAt: now.toISOString()
+    };
+  }
+
   async function completeStage(userId, stage, score) {
     if (!Number.isInteger(stage) || stage < 1 || stage > MAX_STAGE) {
       throw new AccountError(400, "INVALID_STAGE", "Stage must be between 1 and 52.");
@@ -289,6 +372,22 @@ function createPostgresAccountStore(options = {}) {
         INSERT INTO score_events (id, user_id, stage, score, created_at)
         VALUES ($1, $2, $3, $4, $5)
       `, [crypto.randomUUID(), userId, stage, score, now], client);
+
+      const daily = getDailyChallenge(new Date(now));
+      await run(`
+        DELETE FROM challenge_stage_credits
+        WHERE user_id = $1 AND challenge_id LIKE 'daily:%' AND challenge_id != $2
+      `, [userId, daily.challengeId], client);
+      await run(`
+        DELETE FROM challenge_progress
+        WHERE user_id = $1 AND challenge_id LIKE 'daily:%' AND challenge_id != $2
+      `, [userId, daily.challengeId], client);
+      await recordChallengeStage(userId, daily.challengeId, stage, score, daily, now, client);
+
+      const seasonal = getSeasonalEvent(new Date(now));
+      if (seasonal.status === "active") {
+        await recordChallengeStage(userId, seasonal.id, stage, score, seasonal, now, client);
+      }
     });
     return makePublicUser(await getUserById(userId));
   }
@@ -560,6 +659,7 @@ function createPostgresAccountStore(options = {}) {
     logout,
     saveStage,
     completeStage,
+    getChallenges,
     getFriendData,
     searchPlayers,
     saveProfilePhoto,

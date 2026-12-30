@@ -92,7 +92,7 @@ function makePublicUser(row) {
     lastActive: row.last_active_at,
     lastStage: row.last_stage,
     highestUnlockedStage: row.highest_unlocked_stage,
-    totalPoints: row.total_points || 0,
+    totalPoints: Number(row.total_points || 0),
     hasProfilePhoto: Boolean(row.has_profile_photo),
     profilePhotoUrl: profilePhotoUrl(row.id, Boolean(row.has_profile_photo))
   };
@@ -132,6 +132,11 @@ async function verifyPassword(password, encodedHash) {
 }
 
 function createAccountStore(options = {}) {
+  if (options.databaseUrl || process.env.DATABASE_URL) {
+    const { createPostgresAccountStore } = require("./accounts-postgres");
+    return createPostgresAccountStore(options);
+  }
+
   const databasePath = options.databasePath ||
     process.env.DATABASE_PATH ||
     path.join(__dirname, "data", "multiplayer.sqlite");
@@ -660,4 +665,22 @@ function createAccountStore(options = {}) {
   };
 }
 
-module.exports = { AccountError, MAX_PROFILE_PHOTO_BYTES, createAccountStore };
+module.exports = {
+  AccountError,
+  MAX_PROFILE_PHOTO_BYTES,
+  createAccountStore,
+  internals: {
+    normalizeEmail,
+    normalizeDisplayName,
+    validateEmail,
+    getImageDimensions,
+    profilePhotoUrl,
+    makePublicUser,
+    hashPassword,
+    verifyPassword,
+    PASSWORD_MIN_LENGTH,
+    MAX_STAGE,
+    TARGET_SCORE,
+    MAX_PROFILE_PHOTO_BYTES
+  }
+};

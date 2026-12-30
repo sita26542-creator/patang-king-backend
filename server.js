@@ -23,6 +23,8 @@ function createBackend(options = {}) {
   const authRateLimit = options.authRateLimit || AUTH_RATE_LIMIT;
   const authRateWindowMs = options.authRateWindowMs || AUTH_RATE_WINDOW_MS;
   const accountStore = createAccountStore({
+    databaseUrl: options.databaseUrl,
+    pool: options.databasePool,
     databasePath: options.databasePath || process.env.DATABASE_PATH ||
       path.join(__dirname, "data", "multiplayer.sqlite"),
     adminEmail: options.adminEmail,
@@ -111,15 +113,15 @@ function createBackend(options = {}) {
     return match ? match[1] : "";
   }
 
-  function requireUser(request) {
-    const user = accountStore.getUserForToken(getBearerToken(request));
+  async function requireUser(request) {
+    const user = await accountStore.getUserForToken(getBearerToken(request));
     if (!user) throw new AccountError(401, "AUTH_REQUIRED", "Log in to continue.");
     markPlayerActive(user);
     return user;
   }
 
-  function requirePlayer(request) {
-    const user = requireUser(request);
+  async function requirePlayer(request) {
+    const user = await requireUser(request);
     if (user.role !== "player") {
       throw new AccountError(403, "PLAYER_REQUIRED", "This feature is for player accounts.");
     }
@@ -130,7 +132,7 @@ function createBackend(options = {}) {
     if (user && user.role === "player") playerPresence.set(user.id, Date.now());
   }
 
-  function getAdminOverview() {
+  async function getAdminOverview() {
     const now = Date.now();
     const activeSince = now - 60_000;
     for (const [userId, lastSeen] of playerPresence) {
@@ -152,7 +154,10 @@ function createBackend(options = {}) {
       }
     }
 
-    const players = accountStore.listPlayers();
+    const [players, totalPlayers] = await Promise.all([
+      accountStore.listPlayers(),
+      accountStore.countPlayers()
+    ]);
     return {
       stats: {
         onlinePlayers: onlinePlayerIds.size,
@@ -161,7 +166,7 @@ function createBackend(options = {}) {
         waitingPlayers: new Set(queue
           .filter((client) => client.account && client.account.role === "player")
           .map((client) => client.account.id)).size,
-        totalPlayers: accountStore.countPlayers(),
+        totalPlayers,
         updatedAt: new Date(now).toISOString()
       },
       players: players.map((player) => ({
@@ -214,7 +219,7 @@ function createBackend(options = {}) {
         requestUrl.pathname === "/api/profile/photo" ? MAX_PROFILE_PHOTO_BODY_BYTES : MAX_HTTP_BODY_BYTES
       );
       if (requestUrl.pathname === "/api/profile/photo") {
-        const user = requirePlayer(request);
+        const user = await requirePlayer(request);
         if (
           typeof body.data !== "string" ||
           body.data.length > Math.ceil(MAX_PROFILE_PHOTO_BYTES / 3) * 4
@@ -229,7 +234,7 @@ function createBackend(options = {}) {
         ) {
           throw new AccountError(400, "INVALID_PROFILE_PHOTO", "Choose a JPG or PNG image under 256 KB.");
         }
-        sendJson(response, 200, accountStore.saveProfilePhoto(user.id, body.mimeType, imageData), origin);
+        sendJson(response, 200, await accountStore.saveProfilePhoto(user.id, body.mimeType, imageData), origin);
         return;
       }
       if (requestUrl.pathname === "/api/auth/register") {
@@ -243,54 +248,54 @@ function createBackend(options = {}) {
         return;
       }
       if (requestUrl.pathname === "/api/auth/logout") {
-        const user = requireUser(request);
+        const user = await requireUser(request);
         if (user.role === "player") playerPresence.delete(user.id);
-        accountStore.logout(getBearerToken(request));
+        await accountStore.logout(getBearerToken(request));
         sendJson(response, 200, { ok: true, userId: user.id }, origin);
         return;
       }
       if (requestUrl.pathname === "/api/progress/open") {
-        const user = requireUser(request);
-        sendJson(response, 200, accountStore.saveStage(user.id, body.stage), origin);
+        const user = await requireUser(request);
+        sendJson(response, 200, await accountStore.saveStage(user.id, body.stage), origin);
         return;
       }
       if (requestUrl.pathname === "/api/progress/complete") {
-        const user = requireUser(request);
-        sendJson(response, 200, accountStore.completeStage(user.id, body.stage, body.score), origin);
+        const user = await requireUser(request);
+        sendJson(response, 200, await accountStore.completeStage(user.id, body.stage, body.score), origin);
         return;
       }
       if (requestUrl.pathname === "/api/presence") {
-        const user = requireUser(request);
+        const user = await requireUser(request);
         markPlayerActive(user);
         sendJson(response, 200, { ok: true }, origin);
         return;
       }
       if (requestUrl.pathname === "/api/friends/request") {
-        const user = requirePlayer(request);
-        sendJson(response, 200, accountStore.requestFriend(user.id, body.friendId || body.email), origin);
+        const user = await requirePlayer(request);
+        sendJson(response, 200, await accountStore.requestFriend(user.id, body.friendId || body.email), origin);
         return;
       }
       if (requestUrl.pathname === "/api/friends/respond") {
-        const user = requirePlayer(request);
-        sendJson(response, 200, accountStore.respondToFriendRequest(user.id, body.friendId, body.action), origin);
+        const user = await requirePlayer(request);
+        sendJson(response, 200, await accountStore.respondToFriendRequest(user.id, body.friendId, body.action), origin);
         return;
       }
       if (requestUrl.pathname === "/api/friends/remove") {
-        const user = requirePlayer(request);
-        sendJson(response, 200, accountStore.removeFriend(user.id, body.friendId), origin);
+        const user = await requirePlayer(request);
+        sendJson(response, 200, await accountStore.removeFriend(user.id, body.friendId), origin);
         return;
       }
     }
 
     if (request.method === "GET" && requestUrl.pathname === "/api/me") {
-      const user = requireUser(request);
+      const user = await requireUser(request);
       sendJson(response, 200, { user }, origin);
       return;
     }
     const profilePhotoMatch = /^\/api\/players\/([0-9a-f-]{36})\/avatar$/i.exec(requestUrl.pathname);
     if (request.method === "GET" && profilePhotoMatch) {
-      requirePlayer(request);
-      const photo = accountStore.getProfilePhoto(profilePhotoMatch[1]);
+      await requirePlayer(request);
+      const photo = await accountStore.getProfilePhoto(profilePhotoMatch[1]);
       if (!photo) {
         throw new AccountError(404, "PROFILE_PHOTO_NOT_FOUND", "This player has not uploaded a profile photo.");
       }
@@ -308,8 +313,8 @@ function createBackend(options = {}) {
       return;
     }
     if (request.method === "GET" && requestUrl.pathname === "/api/players") {
-      const user = requirePlayer(request);
-      const players = accountStore.searchPlayers(user.id, requestUrl.searchParams.get("search") || "");
+      const user = await requirePlayer(request);
+      const players = await accountStore.searchPlayers(user.id, requestUrl.searchParams.get("search") || "");
       const directory = players.map((player) => {
         const client = Array.from(clients).find((candidate) =>
           candidate.account && candidate.account.id === player.id);
@@ -331,8 +336,8 @@ function createBackend(options = {}) {
       return;
     }
     if (request.method === "GET" && requestUrl.pathname === "/api/friends") {
-      const user = requirePlayer(request);
-      const friendData = accountStore.getFriendData(user.id);
+      const user = await requirePlayer(request);
+      const friendData = await accountStore.getFriendData(user.id);
       const online = (friend) => ({
         ...friend,
         online: Date.now() - (playerPresence.get(friend.id) || 0) < 60_000
@@ -344,18 +349,18 @@ function createBackend(options = {}) {
       return;
     }
     if (request.method === "GET" && requestUrl.pathname === "/api/leaderboard") {
-      const user = requirePlayer(request);
+      const user = await requirePlayer(request);
       const period = requestUrl.searchParams.get("period") || "day";
-      sendJson(response, 200, accountStore.getLeaderboard(period, user.id), origin);
+      sendJson(response, 200, await accountStore.getLeaderboard(period, user.id), origin);
       return;
     }
     if (request.method === "GET" && requestUrl.pathname === "/api/admin/players") {
-      const user = requireUser(request);
+      const user = await requireUser(request);
       if (user.role !== "admin") {
         throw new AccountError(403, "ADMIN_REQUIRED", "Owner access is required.");
       }
       sendJson(response, 200, {
-        players: accountStore.listPlayers().map((player) => ({
+        players: (await accountStore.listPlayers()).map((player) => ({
           displayName: player.displayName,
           email: player.email,
           lastActive: player.lastActive
@@ -364,11 +369,11 @@ function createBackend(options = {}) {
       return;
     }
     if (request.method === "GET" && requestUrl.pathname === "/api/admin/overview") {
-      const user = requireUser(request);
+      const user = await requireUser(request);
       if (user.role !== "admin") {
         throw new AccountError(403, "ADMIN_REQUIRED", "Owner access is required.");
       }
-      sendJson(response, 200, getAdminOverview(), origin);
+      sendJson(response, 200, await getAdminOverview(), origin);
       return;
     }
 
@@ -398,14 +403,14 @@ function createBackend(options = {}) {
   server.on("upgrade", (request, socket, head) => {
     const requestUrl = new URL(request.url, `http://${request.headers.host || "localhost"}`);
     if (requestUrl.pathname !== "/ws") {
-      socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+      socket.write("HTTP/1.1 404 Not Found\nConnection: close\n\n");
       socket.destroy();
       return;
     }
 
     const origin = request.headers.origin;
     if (origin && !allowedOrigins.has(origin)) {
-      socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+      socket.write("HTTP/1.1 403 Forbidden\nConnection: close\n\n");
       socket.destroy();
       return;
     }
@@ -716,7 +721,7 @@ function createBackend(options = {}) {
     send(client, { type: "queue:waiting" });
   }
 
-  function handleMessage(client, message) {
+  async function handleMessage(client, message) {
     if (!message || typeof message !== "object" || Array.isArray(message)) {
       sendError(client, "INVALID_MESSAGE", "Expected a JSON object.");
       return;
@@ -727,7 +732,7 @@ function createBackend(options = {}) {
         sendError(client, "ALREADY_AUTHENTICATED", "This connection already has an account.");
         return;
       }
-      const user = accountStore.getUserForToken(message.token);
+      const user = await accountStore.getUserForToken(message.token);
       if (!user) {
         sendError(client, "AUTH_REQUIRED", "Log in before joining multiplayer.");
         client.close(1008, "Authentication required");
@@ -922,7 +927,16 @@ function createBackend(options = {}) {
         sendError(client, "INVALID_JSON", "Message must contain valid JSON.");
         return;
       }
-      handleMessage(client, message);
+      client.messageQueue = (client.messageQueue || Promise.resolve())
+        .then(() => handleMessage(client, message))
+        .catch((error) => {
+          if (error instanceof AccountError) {
+            sendError(client, error.code, error.message);
+            return;
+          }
+          console.error("WebSocket message failed:", error);
+          sendError(client, "INTERNAL_ERROR", "The request could not be completed.");
+        });
     });
     client.on("close", () => {
       clearTimeout(client.authTimeout);
@@ -968,9 +982,9 @@ function createBackend(options = {}) {
             reject(webSocketError);
             return;
           }
-          const closeDatabase = () => {
+          const closeDatabase = async () => {
             try {
-              accountStore.close();
+              await accountStore.close();
               resolve();
             } catch (error) {
               reject(error);

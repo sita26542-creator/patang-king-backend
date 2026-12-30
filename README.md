@@ -2,8 +2,9 @@
 
 The Node.js service provides player accounts, saved stage progress, a
 developer-only player list, private rooms, random matchmaking, and a WebSocket
-relay. Account data is stored in SQLite. The Multiplayer menu and Login button
-in the game use this local backend by default.
+relay. Account data is stored in SQLite locally, or PostgreSQL when
+`DATABASE_URL` is configured. The Multiplayer menu and Login button in the game
+use this backend.
 
 Private rooms and quick matches open the same 3D Festival maps and kite-cutting
 game used by single-player. Each room participant gets a kite, and account
@@ -40,8 +41,17 @@ The backend listens on `127.0.0.1:8787` by default:
 - Game client defaults: `window.PATANG_API_URL` and `window.PATANG_MULTIPLAYER_WS_URL` in `index.html`
 
 SQLite data is written to `multiplayer-server/data/multiplayer.sqlite` and
-excluded from source control. Use `DATABASE_PATH` to choose another persistent
-location.
+excluded from source control. Use `DATABASE_PATH` to choose another local path.
+
+## Hosted persistence with Neon
+
+The backend selects PostgreSQL when `DATABASE_URL` is set and creates its
+schema during startup. On Render, set `DATABASE_URL` to Neon's pooled
+connection string in the service's private environment settings. Never commit
+the connection string or place it in a client-side file. Deploy this backend
+version before setting the variable; otherwise the running service will keep
+using SQLite. If `DATABASE_URL` is absent, local development continues to use
+SQLite.
 
 `file://` and `null` origins are for private local testing only. For a hosted
 game, set `ALLOWED_ORIGINS` to the exact HTTPS game origin, set `HOST=0.0.0.0`

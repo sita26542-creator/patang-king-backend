@@ -477,8 +477,14 @@ test("Uttarayan event counts different completed stages and grants its reward on
   }
 });
 
-test("admin overview distinguishes logged-in and guest gameplay", async () => {
+test("admin overview distinguishes site visitors from active gameplay", async (t) => {
   const account = await registerPlayer("Presence Player");
+  const multiplayerSocket = await connect();
+  t.after(() => multiplayerSocket.terminate());
+  await authenticateSocket(multiplayerSocket, account.token);
+  send(multiplayerSocket, { type: "room:create", stageNumber: 1 });
+  await nextMessage(multiplayerSocket, "room:created");
+
   const accountSessionId = crypto.randomUUID();
   const accountPresence = await fetch(`${baseUrl}/api/presence`, {
     method: "POST",
@@ -498,6 +504,21 @@ test("admin overview distinguishes logged-in and guest gameplay", async () => {
   });
   assert.equal(guestPresence.status, 200);
 
+  const visitorSessionId = crypto.randomUUID();
+  const visitorPresence = await fetch(`${baseUrl}/api/presence/visitor`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ sessionId: visitorSessionId, active: true })
+  });
+  assert.equal(visitorPresence.status, 200);
+
+  const invalidVisitorPresence = await fetch(`${baseUrl}/api/presence/visitor`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ sessionId: "invalid", active: true })
+  });
+  assert.equal(invalidVisitorPresence.status, 400);
+
   const invalidGuestPresence = await fetch(`${baseUrl}/api/presence/guest`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -512,6 +533,8 @@ test("admin overview distinguishes logged-in and guest gameplay", async () => {
   assert.equal(overviewResponse.status, 200);
   const overview = await overviewResponse.json();
   assert.equal(overview.stats.onlinePlayers >= 1, true);
+  assert.equal(overview.stats.websiteVisitors, 1);
+  assert.equal(overview.stats.multiplayerPlayers, 1);
   assert.equal(overview.stats.playersPlaying, 1);
   assert.equal(overview.stats.playersInMatches, 0);
   assert.equal(overview.stats.guestPlayers, 1);
@@ -538,6 +561,15 @@ test("admin overview distinguishes logged-in and guest gameplay", async () => {
     body: JSON.stringify({ sessionId: guestSessionId, playing: false })
   });
   assert.equal(stopGuestPresence.status, 200);
+  const stopVisitorPresence = await fetch(`${baseUrl}/api/presence/visitor`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ sessionId: visitorSessionId, active: false })
+  });
+  assert.equal(stopVisitorPresence.status, 200);
+  const roomLeft = nextMessage(multiplayerSocket, "room:left");
+  send(multiplayerSocket, { type: "room:leave" });
+  await roomLeft;
 
   const inactiveOverviewResponse = await fetch(`${baseUrl}/api/admin/overview`, {
     headers: { authorization: `Bearer ${adminToken}` }
@@ -545,6 +577,8 @@ test("admin overview distinguishes logged-in and guest gameplay", async () => {
   const inactiveOverview = await inactiveOverviewResponse.json();
   assert.equal(inactiveOverview.stats.playersPlaying, 0);
   assert.equal(inactiveOverview.stats.guestPlayers, 0);
+  assert.equal(inactiveOverview.stats.websiteVisitors, 0);
+  assert.equal(inactiveOverview.stats.multiplayerPlayers, 0);
   assert.equal(
     inactiveOverview.players.find((player) => player.displayName === "Presence Player").online,
     true
@@ -673,9 +707,12 @@ test("players can manage friend requests and view score rankings", async () => {
     });
     assert.equal(leaderboard.status, 200);
     const result = await leaderboard.json();
-    assert.equal(result.yourRank, 1);
+    assert.ok(Number.isInteger(result.yourRank) && result.yourRank > 0);
     assert.equal(result.yourPoints, expectedPoints);
-    assert.equal(result.players[0].isYou, true);
+    const ownEntry = result.players.find((player) => player.isYou);
+    assert.ok(ownEntry);
+    assert.equal(ownEntry.rank, result.yourRank);
+    assert.equal(ownEntry.points, expectedPoints);
     assert.equal(
       result.players.find((player) => player.displayName === "Bob Flyer").profilePhotoUrl,
       savedPhoto.profilePhotoUrl

@@ -49,6 +49,7 @@ function createBackend(options = {}) {
   const playerPresence = new Map();
   const playerPlaySessions = new Map();
   const guestPresence = new Map();
+  const siteVisitorPresence = new Map();
   const authRateLimits = new Map();
 
   function enforceAuthRateLimit(request) {
@@ -153,11 +154,26 @@ function createBackend(options = {}) {
     for (const [sessionId, lastSeen] of guestPresence) {
       if (lastSeen < activeSince) guestPresence.delete(sessionId);
     }
+    for (const [sessionId, lastSeen] of siteVisitorPresence) {
+      if (lastSeen < activeSince) siteVisitorPresence.delete(sessionId);
+    }
 
     const onlinePlayerIds = new Set(playerPresence.keys());
     const liveRooms = Array.from(rooms.values()).filter((room) => room.status === "playing");
     const playingPlayerIds = new Set();
+    const multiplayerPlayerIds = new Set(queue
+      .filter((client) => client.readyState === WebSocket.OPEN &&
+        client.account && client.account.role === "player")
+      .map((client) => client.account.id));
     const roomPlayerIds = new Set();
+    for (const room of rooms.values()) {
+      for (const player of room.players) {
+        if (player.client.readyState === WebSocket.OPEN &&
+            player.client.account && player.client.account.role === "player") {
+          multiplayerPlayerIds.add(player.client.account.id);
+        }
+      }
+    }
     for (const session of playerPlaySessions.values()) {
       onlinePlayerIds.add(session.userId);
       playingPlayerIds.add(session.userId);
@@ -190,7 +206,9 @@ function createBackend(options = {}) {
     return {
       stats: {
         onlinePlayers: onlinePlayerIds.size,
+        websiteVisitors: siteVisitorPresence.size,
         playersPlaying: playingPlayerIds.size,
+        multiplayerPlayers: multiplayerPlayerIds.size,
         guestPlayers: guests.length,
         playersInMatches: roomPlayerIds.size,
         liveMatches: liveRooms.length,
@@ -338,6 +356,24 @@ function createBackend(options = {}) {
         }
         if (body.playing) guestPresence.set(body.sessionId, now);
         else guestPresence.delete(body.sessionId);
+        sendJson(response, 200, { ok: true }, origin);
+        return;
+      }
+      if (requestUrl.pathname === "/api/presence/visitor") {
+        if (
+          typeof body.sessionId !== "string" ||
+          !PRESENCE_SESSION_ID_PATTERN.test(body.sessionId) ||
+          typeof body.active !== "boolean"
+        ) {
+          throw new AccountError(400, "INVALID_PRESENCE", "Visitor presence requires a valid session ID and boolean state.");
+        }
+        const now = Date.now();
+        const activeSince = now - PRESENCE_TTL_MS;
+        for (const [sessionId, lastSeen] of siteVisitorPresence) {
+          if (lastSeen < activeSince) siteVisitorPresence.delete(sessionId);
+        }
+        if (body.active) siteVisitorPresence.set(body.sessionId, now);
+        else siteVisitorPresence.delete(body.sessionId);
         sendJson(response, 200, { ok: true }, origin);
         return;
       }
